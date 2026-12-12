@@ -1,41 +1,75 @@
-# Reproduction Guide
+# Reproduction & Usage Guide
 
-Everything below targets an `sm_86` 6 GB NVIDIA GPU + `AVX-VNNI` x86-64 Linux host (`CUDA 13.5`, `CMake`, `Ninja`, Python 3.12+).
+Works on any x86-64 Linux host with a `6 GB+` NVIDIA GPU (`CUDA Toolkit`, `CMake >= 3.24`, `Python >= 3.10`, fast NVMe SSD, `16–24 GB+` RAM).
 
-## 1. Build & Download
+## 1. Build Engine & Python Environment
 
 ```bash
-./scripts/build.sh                # Builds stripped tintero CUDA sm_86 + AVX-VNNI engine
-./scripts/download.sh Q4_K_M      # Fetches Qwen4-35B-A3B-Cyber Q4_K_M (30.63 GiB) + DFlash2 Q8_0
-# ./scripts/download.sh IQ4_XS    # Optional 29.70 GiB fallback
+./scripts/build.sh --venv         # Auto-detects GPU SM arch (CUDA_ARCH=native), AVX-VNNI, Ninja/Make, nproc
+# Optional: CUDA_ARCH=86-real ./scripts/build.sh
 ```
 
-For full PM9A1 TLC NVMe throughput (`4.55 GB/s` QD6 `O_DIRECT` vs `0.90 GB/s` QLC), place `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` (+ `tokenizer/`) on the fast TLC NVMe at `/home/k/.cache/qwen4/models/Cyber-Q4_K_M/`; `scripts/launch.sh` auto-detects and prefers it.
+## 2. Download Model & DFlash2 Drafter
 
-## 2. Launch Profiles (`131,072` Context, `16,384` Max Gen)
+By default, everything is stored inside `./qwen4-data/`. To place models and caches on a separate fast NVMe partition, create a gitignored `scripts/local.sh`:
 
 ```bash
-# Default Approx profile (COLD_CAP=4, MID=3 [6..34), KV_GPU=4, HOST_CACHE=8192 MiB)
-./scripts/launch.sh q4km-dflash2
+echo 'QWEN4_ROOT="/path/to/fast-nvme/qwen4-data"' > scripts/local.sh
+```
 
-# Exact 100% unpruned k=8 (COLD_CAP=0, CPU_MOE=1, SPLIT_70, 4P+4E ColdMoeWorkerPool)
+Then download the weights:
+
+```bash
+./scripts/download.sh Q4_K_M            # Qwen4-35B-A3B-Cyber Q4_K_M (30.63 GiB) + DFlash2 Q8_0 + SHA-256 check
+# ./scripts/download.sh Q3_K_M          # Smaller quant option
+# ./scripts/download.sh IQ4_XS          # 29.70 GiB fallback
+# ./scripts/download.sh Q4_K_M --mmproj # Also download mmproj for Vision
+```
+
+`download.sh` uses `hf` CLI when installed, or automatically falls back to `aria2c` / `curl` (set `USE_ARIA2=1` to force `aria2c`).
+
+## 3. Launch Profiles (`262,144` Context)
+
+```bash
+# Default Approx profile (Q4_K_M + DFlash2, 262K ctx, persistent prefix anchor cache, idle auto-unload)
+./scripts/launch.sh
+
+# Pure text-only mode (disables vision encoder at startup)
+./scripts/launch.sh --text-only
+
+# Exact 100% unpruned k=8 (COLD_CAP=0, CPU_MOE=1)
 ./scripts/launch.sh q4km-lossless
 
 # Pure base without DFlash2 speculation
 ./scripts/launch.sh q4km-base
 ```
 
-The server exposes OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) endpoints on `http://127.0.0.1:8080`.
+The server exposes OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints on `http://127.0.0.1:8080`.
 
-## 3. Benchmarks & Quality Gates
+### Live Text-Only ↔ Vision Switching
+
+When Vision is available (`tintero-vision` + `mmproj` present), you can toggle Vision without restarting the server:
 
 ```bash
+curl -X POST http://127.0.0.1:8080/models/vision/off
+curl -X POST http://127.0.0.1:8080/models/vision/on
+curl http://127.0.0.1:8080/models/vision
+```
+
+Or select `<model>-text` directly in your client's model dropdown for text-only requests.
+
+## 4. Tests, Benchmarks & Quality Gates
+
+```bash
+# Qwen4 thinking-effort & tag-leak unit tests (31 tests)
+.venv/bin/python engines/tintero/serve/test_qwen4_thinking.py
+
 # Strict 7-workload suite (rustc, Python AST, DAG 14+8, split prefill/decode SSD I/O)
 .venv/bin/python scripts/bench_workloads.py --trials 5 --warmup-trials 1 --out benchmarks/run.json
 
 # Tokenizer-exact 114,688-token 3-needle diverse-filler 128K test
 .venv/bin/python scripts/bench_128k_exact.py --out benchmarks/128k_run.json
 
-# 10-case quality + native logprobs perplexity gate
-.venv/bin/python scripts/quality_gate.py --out benchmarks/quality_run.json
+# 10-case quality + native logprobs perplexity check
+.venv/bin/python scripts/quality_check.py --out benchmarks/quality_run.json
 ```

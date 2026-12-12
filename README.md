@@ -1,75 +1,134 @@
-# Qwen4-35B-A3B-Cyber on RTX 3050 6 GB
+# Qwen4-35B-A3B-Cyber on RTX 3050 6 GB (Daily-Driver Fork)
 
-Serving a `30.63 GiB` sparse MoE at `131,072` context on a `5,826 MiB` VRAM laptop is a **data-movement problem**, not a GPU FLOPs problem. This repository documents hardware-specific inference research on one machine using a stripped, `sm_86` + `AVX-VNNI` fork of [`GodGMN/tintero`](https://github.com/GodGMN/tintero) (`engines/tintero/`).
+Run the **`30.63 GiB` `Qwen4-35B-A3B-Cyber` sparse MoE** at **`262,144` context** on a **`6 GB VRAM` NVIDIA laptop** (`RTX 3050 Laptop`, `5,826 MiB` usable VRAM, `19 GiB` RAM, NVMe SSD) at **`30–58 tok/s`** decode with **`< 1.5 s`** cached multi-turn & New-Chat latency, on-demand GPU Vision, and **`~3 W P8`** idle power.
 
-[Architecture & Roofline](docs/architecture.md) · [Evidence Ledger](docs/benchmarking.md) · [Reproduce](docs/reproduce.md)
+Built on a stripped, `CUDA` + `AVX2/AVX-VNNI` fork of [`GodGMN/tintero`](https://github.com/GodGMN/tintero) (`engines/tintero/`) and extended from the upstream [`LazyGreed/qwen4-35b-a3b-rtx3050`](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050) P15–P23 research baseline into a portable daily-driver OpenAI + Anthropic server.
 
-## Frozen Contract & Hardware
+[Architecture & Roofline](docs/architecture.md) · [Evidence Ledger](docs/benchmarking.md) · [Reproduction & Usage Guide](docs/reproduce.md)
 
-| Dimension | Specification |
-|---|---|
-| **GPU** | `NVIDIA GeForce RTX 3050 Laptop 6 GB` (`sm_86`, `5,826 MiB` usable VRAM, `192 GB/s` GDDR6, PCIe 4.0 ×8 = `12.74 GB/s` H2D) |
-| **CPU / RAM** | `Intel Core i5-12450HX` (`4P+4E = 8C/12T`, `AVX2`, `FMA`, `AVX-VNNI` `32.1 GB/s`), `19.2 GiB DDR5` (`zram0`) |
-| **Storage** | `nvme1n1` Samsung PM9A1 TLC (`/`, `1.78 / 3.41 / 4.55 GB/s` QD1/3/6 `O_DIRECT`, primary); `nvme0n1` Micron QLC (`/nixcord/data`, `0.68–0.90 GB/s`) |
-| **Exclusive Model** | [`sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) (rev `2632aa1e9d49e6f005868d53ce26115cf102750d`) |
-| **Primary / Fallback** | `Q4_K_M` (`30.63 GiB`, SHA-256 `ec9f7bb8...6d4a`) / `IQ4_XS` (`29.70 GiB`, SHA-256 `c387a3c7...6dbf`) |
-| **Context / Gen** | `131,072` context, `16,384` max generation (`llama.cpp` + `256K` retired; preserved in [ledger](docs/benchmarking.md)) |
+---
 
-## Headline Results (Two-Track Discipline)
+## Highlights & Daily-Driver Upgrades
 
-Exact (`COLD_CAP=0`, unpruned `k=8`) and Approximate (`COLD_CAP=4`, middle layers `[6..34)` at `COLD_MID_CAP=3` with L2-RMS renormalization) are tracked strictly separately across all receipts.
+- **Full `262,144` Context on 6 GB VRAM**: Elastic host-mapped `Q4_0` KV cache (`0 MiB` VRAM KV overhead) + 1-layer VRAM KV staging (`192 MiB` cap) + **32K Single-Window Pinned-Host Prefill** (`h_win_res`, `0 MiB` extra VRAM, 100% bit-exact FP32 residuals — `+46%` faster cold prefill).
+- **Persistent Disk System-Prompt Anchor Cache** (`qwen4-data/prefix-cache`): Automatically snapshots system-prompt prefixes (`128..32,768` tokens) with strict model/GGUF/layout compatibility signatures and exact token verification. Survives **New Chats**, **effort switches (`off`/`low`/`high`/`xhigh`)**, **auto-title calls**, **idle auto-unload**, and **full server restarts** at **94–99.9% cache hit** (`~1–3 s` vs `40–45 s`).
+- **2048 MiB Tiered Prefix Parking + Raw Assistant Turn Replay**:
+  - Long `100K–250K` conversations survive interleaved short side requests (e.g. chat UI auto-title) and chat switching without losing their KV+SSM state.
+  - Exact raw assistant token replay eliminates Jinja `| trim` and tool-call whitespace mismatches, delivering **99.9% `GenEnd` cache hits** after `thinking=on` turns and multi-thousand-token tool calls (e.g. `write_file`).
+- **On-Demand Elastic GPU Vision + Live Text-Only Switch**:
+  - Releases/reclaims engine VRAM elastically (`VRAM_RELEASE` / `VRAM_RECLAIM`) for `~1.4 s` GPU image encoding with **`0 MiB` idle VRAM/RAM**, backed by a persistent disk vision cache (`0.00 s` repeat hit).
+  - Switch between Vision and Text-Only via CLI (`--text-only` / `--vision`), HTTP (`POST /models/vision/off`, `POST /models/vision/on`), or model ID alias (`<model>` vs `<model>-text`).
+- **Strict Qwen4 Thinking Controls**: Native `reasoning_effort` (`off`, `low`, `high`, `xhigh`, `auto`), `thinking_budget`, and zero `<think>` tag leakage (31/31 unit tests in [`test_qwen4_thinking.py`](engines/tintero/serve/test_qwen4_thinking.py)).
+- **Idle Power Efficiency (No GPU Driver Hacks)**: Zero-wakeup idle telemetry drops the GPU naturally to **`~3.1 W P8`** while resident, and `IDLE_UNLOAD_S=600` automatically unloads the model after 10 minutes idle to free 100% RAM/VRAM (reloads in `~5–9 s` + instant disk anchor restore).
 
-### Latest P20–P21 Strict 3-Trial Medians on Samsung PM9A1 (`HOST_CACHE_MIB=8192`, `warmup=1, trials=3`)
+---
 
-| Workload | Exact P18 (5-trial ref) | Exact P20b (`fast-promote`) | **Exact P21-B+C** (`CAP=0`) | Approx P18 (5-trial ref) | **Approx P21-B+C** (`CAP=4/3`) | Exact Gain vs P18 |
-|---|---:|---:|---:|---:|---:|---:|
-| `REASONING_4K` | 19.44 (`5/5`) | 21.00 (`3/3`) | **23.60 tok/s** (`3/3`, peak `24.30`) | 33.35 (`5/5`) | **33.47 tok/s** (`2/3`†, peak `37.68`) | **+21.4%** |
-| `VERBATIM_EDIT` | 16.04 (`5/5`) | 17.75 (`3/3`) | **22.41 tok/s** (`3/3`, peak `22.70`) | 41.71 (`5/5`) | **43.85 tok/s** (`3/3`, peak `43.90`) | **+39.7%** |
-| `SUSTAINED_2K` | 15.87 (`5/5`) | 17.09 (`3/3`) | **17.55 tok/s** (`3/3`, peak `18.02`) | 28.92 (`5/5`) | **30.37 tok/s** (`3/3`, peak `30.78`) | **+10.6%** |
-| `TOOL_CALLING` | 16.43 (`5/5`) | 16.47 (`3/3`) | **17.19 tok/s** (`3/3`, peak `17.33`) | 28.34 (`5/5`) | **28.17 tok/s** (`3/3`, peak `29.38`) | **+4.6%** |
-| `AGENTIC_REAL` | 12.87 (`5/5`) | 13.62 (`3/3`) | **15.31 tok/s** (`3/3`, peak `16.49`) | 27.34 (`5/5`) | **28.82 tok/s** (`3/3`, peak `29.21`) | **+19.0%** |
+## Live Cache & Prefill Benchmarks (`Q4_K_M`, RTX 3050 6 GB)
 
-*†Approx P21-B+C `REASONING_4K` trial 1 missed `has_8=False` (`has_14=True, has_path=True`); `0.0 MiB` swap across all Approx P21-B+C trials. Full 7-workload P15/P18 5-trial baseline (including `RUST_1K` and `CODE_EDIT_1K`) preserved in [Evidence Ledger](docs/benchmarking.md).*
+Measured on `Qwen4-35B-A3B-Cyber-Q4_K_M` (`262,144` ctx, DFlash2 `Q8_0`, `HOST_CACHE_MIB=9216`):
 
-### Key Verified Milestones
+| Scenario | Prompt | Cached (`%`) | Prefill Time | Decode Speed |
+|---|---:|---:|---:|---:|
+| Cold 17.2K prompt (`off`, 1-window sweep) | 17,194 | 0 (`0.0%`) | `44.8 s` (`383 tok/s`) | `34.7 tok/s` |
+| Multi-turn after `prose + write_file` tool call (`GenEnd` hit) | 17,576 | **17,551 (`99.9%`)** | **`0.96 s`** | **`53.2 tok/s`** |
+| Multi-turn with `thinking=low` (`GenEnd` hit) | 17,286 | **17,268 (`99.9%`)** | **`0.81 s`** | **`57.7 tok/s`** |
+| Resume 22.9K chat after interleaved auto-title side call | 22,917 | **22,895 (`99.9%`)** | **`1.23 s`** | `30.1 tok/s` |
+| **New Chat B / C** (reusable System-Prompt Anchor) | 17,175 | **17,152 (`99.9%`)** | **`1.08–1.24 s`** | `35.5–36.9 tok/s` |
+| **Switch back to 23K Chat A** (stayed parked during B & C) | 23,002 | **22,984 (`99.9%`)** | **`1.01 s`** | `19.9 tok/s` |
+| **After Full Server Restart** (`off`, cold RAM → SSD anchor) | 17,154 | **17,136 (`99.9%`)** | **`3.3 s`** (`13.3×` faster) | — |
+| **After Full Server Restart** (switch `off` → `low`, SSD anchor) | 17,157 | **17,136 (`99.9%`)** | **`1.55 s`** (`25.8×` faster) | — |
+| **After Full Server Restart** (auto-title, SSD anchor) | 288 | **271 (`94.1%`)** | **`1.20 s`** (`3.7×` faster) | — |
 
-- **P15–P21 Exact (`COLD_CAP=0`) Breakthrough:** Flattened `O_DIRECT` PM9A1 reads (`P15`), async CPU-RAM || GPU-Miss overlap (`P16`), persistent `4P+4E` `ColdMoeWorkerPool` + zero-barrier `AVX-VNNI` (`P17`), zero-alloc `get_ram_ptr_touch` (`P18`), gated fast-promote bandit (`P20b/c`), grouped `Q4_K x Q8_1 __dp4a` on `use_overlap` (`P21-B`), and async CPU-RAM MoE overlapped with NVMe `O_DIRECT` `fetch_batch` via `P.pin[s]` slot pinning (`P21-C`) swept 5/5 Exact workloads (`15/15` pass): **`REASONING_4K` `23.60 tok/s`** (`24.30` peak, `+21.4%` vs P18), **`VERBATIM_EDIT` `22.41 tok/s`** (`+39.7%` vs P18), **`AGENTIC_REAL` `15.31 tok/s`** (`+19.0%` vs P18) ([receipt](benchmarks/p21bc_exact_3trial.json)).
-- **P20c + P21-B+C Approx (`COLD_CAP=4, MID=3`):** Gated fast-promote bandit + grouped `__dp4a` + async overlap pushed `VERBATIM_EDIT` to **`43.85 tok/s`** (`43.90` peak, `+5.1%` vs P18), `SUSTAINED_2K` to **`30.37 tok/s`** (`+5.0%`), `AGENTIC_REAL` to **`28.82 tok/s`** (`+5.4%`), and `REASONING_4K` to **`37.68 tok/s` peak** with **`0.0 MiB` swap** ([receipt](benchmarks/p21bc_approx_3trial.json)).
-- **6 GB Silicon Roofline:** Usable VRAM holds `21` experts/layer (`8.2%` of MoE). Zero-overhead hardware floor on `Q4_K_M` is **`~133 tok/s`** (`57 MiB/tok` PCIe `4.5 ms` + `3.8 MB/tok` SSD `0.8 ms` + `2.91 GiB` dense `2.2 ms`). Widening `M > 8` (`P19` 63-token copy-verify) thrashes the `21`-slot cache (`40.52 -> 29.49 tok/s`) and was reverted.
-- **Exact `128K` Needle Gate (`114,699` tok, 10-domain filler):** **`21.38 tok/s`** decode, **`3/3` needles PASS** (`10%/50%/90%`), `5,563 MiB` VRAM ([receipt](benchmarks/cyber_q4km_128k_exact_p11_p12.json)).
-- **Quality Gate (10-case + PPL):** Both Exact (`CAP=0`, `PPL 1.441`) and Approx (`CAP=4, MID=3`, `PPL 1.518`) score **`9/10` PASS** (`6/6` needle, `tool/weather_paris` PASS).
+---
 
 ## Quick Start
 
-### 1. Build Engine & Python Environment
+### Requirements
+- Linux x86-64 with an NVIDIA GPU (`6 GB+` VRAM, Ampere/Ada/Blackwell/Turing)
+- CUDA Toolkit (`nvcc` in `/usr/local/cuda/bin` or `/opt/cuda/bin`), CMake `>= 3.24`, C++20 compiler, Python `>= 3.10`
+- Fast NVMe SSD (`>= 35 GB` free for `Q4_K_M` + DFlash2 + caches) and `16–24 GB+` system RAM
 
-Requires Linux, NVIDIA CUDA Toolkit (`nvcc`), CMake `>= 3.24`, and Python `>= 3.10`.
+### 1. Clone & Build
 
 ```bash
-./scripts/build.sh --venv          # builds engines/tintero/build/tintero (auto-detects GPU SM arch & AVX-VNNI) + .venv
+git clone https://github.com/sh1nr4i/qwen4-35b-a3b-rtx3050.git
+cd qwen4-35b-a3b-rtx3050
+./scripts/build.sh --venv
 ```
+
+`scripts/build.sh` automatically detects your GPU SM architecture (`CUDA_ARCH=native`), CPU AVX-VNNI support, Ninja/Make, and CPU cores, and creates `.venv` with `jinja2`, `regex`, and `numpy`.
 
 ### 2. Download Model & DFlash2 Drafter
 
-Models are stored locally in `./qwen4-data/models` by default (override with `QWEN4_ROOT=/path/to/data` or `scripts/local.sh`):
+Models are stored in `./qwen4-data/models` by default (override with `QWEN4_ROOT=/path/to/data` or `scripts/local.sh`):
 
 ```bash
-./scripts/download.sh Q4_K_M       # Q4_K_M (30.6 GiB) + DFlash2 Q8_0 (auto-uses hf or aria2c/curl)
-# Optional: ./scripts/download.sh Q4_K_M --mmproj   # also fetch mmproj for Vision
+./scripts/download.sh Q4_K_M           # Primary: Q4_K_M (30.63 GiB) + DFlash2 Q8_0 + SHA-256 verify
+# ./scripts/download.sh Q3_K_M         # Smaller/faster quant option
+# ./scripts/download.sh Q4_K_M --mmproj  # Also download vision mmproj
 ```
 
-### 3. Launch Server (262K Context, Persistent Prefix Cache, On-Demand Vision)
+Uses `hf` CLI when available, or automatically falls back to multi-connection `aria2c` / `curl`.
+
+### 3. Launch the Server
 
 ```bash
-./scripts/launch.sh                # Default: Q4_K_M + DFlash2, 262,144 ctx, auto Vision if mmproj+tintero-vision present
-./scripts/launch.sh --text-only    # Force pure text-only mode (faster boot, 0 vision overhead)
-./scripts/launch.sh q4km-lossless  # Exact 100% unpruned k=8 baseline
+./scripts/launch.sh                    # Default: Q4_K_M + DFlash2, 262,144 ctx, auto Vision if available
+./scripts/launch.sh --text-only        # Force text-only mode (faster startup, 0 vision overhead)
+./scripts/launch.sh q4km-lossless      # Exact 100% unpruned k=8 (COLD_CAP=0)
+./scripts/launch.sh --help             # Show all profiles and flags
 ```
 
-- **OpenAI & Anthropic API**: `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`)
-- **Live Text-Only ↔ Vision Switch**: `POST /models/vision/off` or `POST /models/vision/on` (or select `<model>-text` as the model ID in clients)
-- **Daily-Driver Efficiency**:
-  - **Persistent System-Prompt Anchor Cache** (`qwen4-data/prefix-cache`): 94–99.9% cache hit on New Chats, effort switches (`off`/`low`/`high`/`xhigh`), auto-title calls, and even after full server restarts (`~1–3 s` vs `40–45 s`).
-  - **2048 MiB Tiered Prefix Parking + Raw Assistant Turn Replay**: survives 100K+ contexts across interleaved side calls and tool-call / thinking turns (`99.9%` `GenEnd` hit).
-  - **Zero-Wakeup Idle Telemetry + Idle Auto-Unload (`IDLE_UNLOAD_S=600`)**: drops GPU to idle `P8` (~3 W) immediately when idle and frees RAM/VRAM after 10 min of inactivity.
-  - **Single-Window Pinned-Host Prefill (`32K`)**: processes 14K–32K cold prompts in a single weight sweep (`+46%` faster cold prefill) with `0 MiB` extra VRAM.
+Server endpoints on `http://127.0.0.1:8080`:
+- **OpenAI API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`
+- **Anthropic API**: `/v1/messages`
+- **Model & Vision Management**: `GET /health`, `GET /models/vision`, `POST /models/vision/on`, `POST /models/vision/off`, `POST /models/load`, `POST /models/unload`
+
+---
+
+## Configuration & Environment Overrides
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `QWEN4_ROOT` | `./qwen4-data` | Root directory for `models/`, `logs/`, `prefix-cache/`, `vision-cache/` |
+| `PORT` / `HOST` | `8080` / `127.0.0.1` | HTTP bind address |
+| `CTX` | `262144` | Context window size (`<= 262144`) |
+| `IDLE_UNLOAD_S` | `600` | Seconds of inactivity before auto-unloading RAM/VRAM (`0` = stay loaded) |
+| `REASONING_EFFORT` | `auto` | Default thinking level: `off`, `low`, `high`, `xhigh`, `auto` |
+| `THINKING_BUDGET` | `32768` | Max thinking tokens before auto-closing `</think>` (`0` = unlimited) |
+| `VISION` | `auto` | `auto`, `1` (force on), `0` (text-only) |
+| `VISION_GPU` | `ondemand` | `ondemand` (elastic GPU VMM, 0 MiB idle), `gpu`, or `cpu` |
+| `TINTERO_QWEN4_HOST_CACHE_MIB` | `9216` (`Q4_K_M`) / `6144` (`Q3_K_M`) | Pinned host-RAM expert cache size |
+| `TINTERO_QWEN4_PREFIX_PARK_MIB` | `2048` | Lazy host-RAM budget for parked conversations & system anchors |
+| `TINTERO_QWEN4_ANCHOR_DISK_MAX` | `6` | Max persistent SSD system-prompt anchor files (`0` = RAM only) |
+| `TINTERO_QWEN4_PREFILL_WINDOW` | `32768` | Single-window prefill batch size (uses pinned host residual when `> VRAM`) |
+
+To persist local overrides (e.g. a custom NVMe mount), create `scripts/local.sh` (gitignored):
+```bash
+QWEN4_ROOT="/path/to/fast-nvme/qwen4-data"
+```
+
+---
+
+## Reference Hardware & Upstream Research Baseline
+
+| Dimension | Reference Machine |
+|---|---|
+| **GPU** | `NVIDIA GeForce RTX 3050 Laptop 6 GB` (`sm_86`, `5,826 MiB` usable VRAM, `192 GB/s` GDDR6, PCIe 4.0 ×8) |
+| **CPU / RAM** | `Intel Core i5-12450HX` (`4P+4E = 8C/12T`, `AVX2`, `FMA`, `AVX-VNNI`), `19.2 GiB DDR5` (`zram0`) |
+| **Exclusive Model** | [`sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) (rev `2632aa1e9d49e6f005868d53ce26115cf102750d`) |
+| **Primary / Fallback** | `Q4_K_M` (`30.63 GiB`, SHA-256 `ec9f7bb8...6d4a`) / `IQ4_XS` (`29.70 GiB`, SHA-256 `c387a3c7...6dbf`) |
+
+### Upstream P20–P21 Strict 3-Trial Medians (`HOST_CACHE_MIB=8192`, `warmup=1, trials=3`)
+
+Exact (`COLD_CAP=0`, unpruned `k=8`) and Approximate (`COLD_CAP=4`, middle layers `[6..34)` at `COLD_MID_CAP=3` with L2-RMS renormalization):
+
+| Workload | Exact P18 (5-trial ref) | **Exact P21-B+C** (`CAP=0`) | Approx P18 (5-trial ref) | **Approx P21-B+C** (`CAP=4/3`) | Exact Gain vs P18 |
+|---|---:|---:|---:|---:|---:|
+| `REASONING_4K` | 19.44 (`5/5`) | **23.60 tok/s** (`3/3`, peak `24.30`) | 33.35 (`5/5`) | **33.47 tok/s** (`2/3`, peak `37.68`) | **+21.4%** |
+| `VERBATIM_EDIT` | 16.04 (`5/5`) | **22.41 tok/s** (`3/3`, peak `22.70`) | 41.71 (`5/5`) | **43.85 tok/s** (`3/3`, peak `43.90`) | **+39.7%** |
+| `SUSTAINED_2K` | 15.87 (`5/5`) | **17.55 tok/s** (`3/3`, peak `18.02`) | 28.92 (`5/5`) | **30.37 tok/s** (`3/3`, peak `30.78`) | **+10.6%** |
+| `TOOL_CALLING` | 16.43 (`5/5`) | **17.19 tok/s** (`3/3`, peak `17.33`) | 28.34 (`5/5`) | **28.17 tok/s** (`3/3`, peak `29.38`) | **+4.6%** |
+| `AGENTIC_REAL` | 12.87 (`5/5`) | **15.31 tok/s** (`3/3`, peak `16.49`) | 27.34 (`5/5`) | **28.82 tok/s** (`3/3`, peak `29.21`) | **+19.0%** |
+
+Full benchmark receipts, roofline math, and 128K needle-in-a-haystack verification are documented in [Architecture & Roofline](docs/architecture.md) and [Evidence Ledger](docs/benchmarking.md).
