@@ -75,3 +75,6 @@ if [ -f "$DEST/SHA256SUMS" ] && grep -q "$MODEL_FILE" "$DEST/SHA256SUMS"; then
   echo "Verifying SHA256..."
   (cd "$DEST" && grep "$MODEL_FILE" SHA256SUMS | sha256sum -c -)
 fi
+
+# Clean up HuggingFace download metadata caches left in local model folders.
+rm -rf "$DEST/.cache" "$MODELS/DFlash2/.cache" "$MODELS/mmproj/.cache"
