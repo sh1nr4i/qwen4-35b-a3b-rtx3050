@@ -126,8 +126,8 @@ def storage():
     lsblk = run(["lsblk", "-J", "-o", "NAME,SIZE,TYPE,MOUNTPOINT,MODEL,ROTA,SCHED,PHY-SEC,LOG-SEC,FSTYPE"])
     return {
         "lsblk": json.loads(lsblk) if lsblk else None,
-        "mounts": run(["findmnt", "-o", "TARGET,SOURCE,FSTYPE,OPTIONS", "/nixcord/data", "/home", "/boot", "/"]),
-        "df": run(["df", "-hT", "/nixcord/data", "/home"]),
+        "mounts": run(["findmnt", "-o", "TARGET,SOURCE,FSTYPE,OPTIONS", "/home", "/boot", "/"]),
+        "df": run(["df", "-hT", "/home", "/"]),
         "smart": run(["smartctl", "-a", "/dev/nvme0n1"]) is not None,  # needs root, recorded for honesty
     }
 

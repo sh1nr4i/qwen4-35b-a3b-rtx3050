@@ -172,7 +172,7 @@ def normalize_request(req):
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
                "user", "safety_identifier", "max_tool_calls", "stream_options", "prompt", "conversation",
-               "top_logprobs", "thinking_budget", "enable_thinking", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
+               "top_logprobs", "thinking_budget", "enable_thinking", "preserve_thinking", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
@@ -189,7 +189,7 @@ def normalize_request(req):
     if "client_metadata" in req and (not isinstance(req["client_metadata"], dict) or any(
             not isinstance(k, str) or not isinstance(v, str) for k, v in req["client_metadata"].items())):
         raise ValueError("client_metadata must be a string-to-string object")
-    for key in ("stream", "store", "background", "parallel_tool_calls", "enable_thinking"):
+    for key in ("stream", "store", "background", "parallel_tool_calls", "enable_thinking", "preserve_thinking"):
         if key in req and not isinstance(req[key], bool):
             raise ValueError(f"{key} must be a boolean")
     if req.get("previous_response_id") is not None:
@@ -345,7 +345,7 @@ def normalize_request(req):
     instruction = validation.prompt()
     if instruction:
         messages = with_system_note(messages, instruction)
-    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "thinking_budget", "enable_thinking", "ablate")
+    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "thinking_budget", "enable_thinking", "preserve_thinking", "ablate")
                   if k in req}
     normalized.update(messages=messages, tools=tools, tool_choice=choice, _response_validation=validation)
     if "max_output_tokens" in req:

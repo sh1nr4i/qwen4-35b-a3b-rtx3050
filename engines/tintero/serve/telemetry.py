@@ -131,7 +131,7 @@ class _Reader:
 
     def _start(self):
         args = self.argv + (["--skip", ",".join(sorted(self.skip))] if self.skip else [])
-        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         q: queue.Queue = queue.Queue()
@@ -1064,9 +1064,10 @@ def _cpu_name():
         except (OSError, subprocess.SubprocessError):
             pass
     elif os.path.exists("/proc/cpuinfo"):
-        for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
-            if line.startswith("model name"):
-                return line.split(":", 1)[1].strip()
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
     return platform.processor() or None
 
 
@@ -1083,7 +1084,8 @@ class _CpuRamFallback:
                 return idle.value, kern.value + user.value           # kernel time includes idle
             return None
         try:
-            f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+            with open("/proc/stat", encoding="utf-8", errors="replace") as fh:
+                f = [int(x) for x in fh.readline().split()[1:]]
             return f[3] + f[4], sum(f)
         except (OSError, ValueError):
             return None
@@ -1110,7 +1112,8 @@ class _CpuRamFallback:
                 return m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys
             return None, None
         try:
-            info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+            with open("/proc/meminfo", encoding="utf-8", errors="replace") as fh:
+                info = dict(line.split(":", 1) for line in fh)
             total = int(info["MemTotal"].split()[0]) * 1024
             avail = int(info["MemAvailable"].split()[0]) * 1024
             return total - avail, total
@@ -1135,7 +1138,7 @@ class Telemetry:
         returns it to once a second at once."""
         self.extra = extra
         self.busy = busy
-        self.watched_at = time.monotonic()           # (starts watched: the first readings come at the usual pace)
+        self.watched_at = 0.0                        # (starts idle-paused after initial sample until a request or /metrics wakes it)
         self._wake = threading.Event()
         self._slow = False
         self.lock = threading.Lock()
@@ -1252,14 +1255,15 @@ class Telemetry:
     def touch(self) -> None:
         """Someone looks at the numbers, or a request starts: back to once a second, now."""
         self.watched_at = time.monotonic()
-        if self._slow:
-            self._wake.set()
+        self._wake.set()
 
-    def pause(self) -> float:
-        """The seconds to the next reading."""
-        quiet = self.busy is not None and time.monotonic() - self.watched_at > WATCH_S
+    def pause(self) -> float | None:
+        """Seconds to the next reading, or None to sleep with zero NVML/CPU wakeups while idle and unwatched."""
+        quiet = self.busy is not None and (self.watched_at == 0.0 or time.monotonic() - self.watched_at > WATCH_S)
         try:
-            return IDLE_S if quiet and not self.busy() else 1.0
+            if quiet and not self.busy():
+                return None
+            return 1.0
         except Exception:  # noqa: BLE001 - not known: the usual pace
             return 1.0
 
@@ -1282,7 +1286,7 @@ class Telemetry:
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             wait = self.pause()
-            self._slow = wait > 1.0
+            self._slow = wait is None or wait > 1.0
             if self._slow:
                 self._wake.wait(wait)
                 self._wake.clear()

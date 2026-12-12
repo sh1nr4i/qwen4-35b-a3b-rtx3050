@@ -56,7 +56,7 @@ inline VisionPrompt read_images(std::istream& in, const std::vector<int>& ids, i
     }
     if (plan.images.empty() || in.peek() != std::char_traits<char>::eof())
         throw std::invalid_argument("image record count does not match prompt");
-    for (int i = 0; i < limit; ++i, ++pos)
+    for (int i = 0; i < limit + 16; ++i, ++pos)
         plan.positions.push_back({pos, pos, pos});
     return plan;
 }

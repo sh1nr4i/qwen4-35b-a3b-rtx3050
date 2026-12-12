@@ -39,32 +39,43 @@ def projection_identity(args, env, engine_model, check_cancel):
         raise OSError("cannot locate the vision encoder executable")
     stamps, digests = {}, {}
 
-    def digest(path):
+    def digest(path, fast_large=False):
         path = Path(path).absolute()
         before = path.stat()
         if not stat.S_ISREG(before.st_mode):
             raise OSError("a vision asset is not a regular file")
         stamp = file_stamp(before)
-        if stamp not in digests:
+        cache_key = (stamp, fast_large)
+        if cache_key not in digests:
             value = hashlib.sha256()
             with path.open("rb") as file:
-                while block := file.read(BLOCK_SIZE):
+                if fast_large and before.st_size > (256 << 20):
+                    # Large GGUF model files (e.g. 16-24 GiB): hash size + full header/metadata (4 MiB) + tail (4 MiB)
+                    # instead of reading 16+ GiB from disk on every server boot (~5 ms vs ~12 s).
+                    edge = 4 << 20
+                    value.update(f"fast-gguf-v1:{before.st_size}:".encode())
+                    value.update(file.read(edge))
                     check_cancel()
-                    value.update(block)
+                    file.seek(before.st_size - edge)
+                    value.update(file.read(edge))
+                else:
+                    while block := file.read(BLOCK_SIZE):
+                        check_cancel()
+                        value.update(block)
                 if stamp != file_stamp(os.fstat(file.fileno())):
                     raise OSError("a vision asset changed while it was being read")
-            digests[stamp] = value.hexdigest()
+            digests[cache_key] = value.hexdigest()
         if stamps.setdefault(path, stamp) != stamp:
             raise OSError("a vision asset changed while it was being read")
-        return digests[stamp]
+        return digests[cache_key]
 
     def model_digests(path):
         path = Path(path)
         split = re.fullmatch(r"(.+)-00001-of-(\d{5})\.gguf", path.name)
         if not split:
-            return [digest(path)]
+            return [digest(path, fast_large=True)]
         prefix, total = split.groups()
-        return [digest(path.with_name(f"{prefix}-{i:05d}-of-{total}.gguf")) for i in range(1, int(total) + 1)]
+        return [digest(path.with_name(f"{prefix}-{i:05d}-of-{total}.gguf"), fast_large=True) for i in range(1, int(total) + 1)]
 
     identity = {
         "format": FORMAT,

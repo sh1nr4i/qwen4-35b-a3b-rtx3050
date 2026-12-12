@@ -530,6 +530,384 @@ __global__ void unpack_top20_candidates_kernel(const uint64_t* __restrict__ keys
     out[i] = {id, score};
 }
 
+// ---- Multi-row batched (B = 1..8) Q8_1 x 1-bit/2-bit __dp4a HeadProxy kernels ----
+// Reads the compact proxy weights ONCE from VRAM for all B rows simultaneously.
+
+__global__ void proxy_reset_aux_multi_kernel(uint32_t* __restrict__ aux,
+                                             uint32_t* __restrict__ hist,
+                                             int B) {
+    const int r = blockIdx.x;
+    if (r >= B) return;
+    uint32_t* a = aux + size_t(r) * kAuxInts;
+    uint32_t* h = hist + size_t(r) * kHistBins;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        a[kAuxMaxOrd] = 0u;
+        a[kAuxMinOrd] = 0xFFFFFFFFu;
+        a[kAuxCutBin] = 0u;
+        a[kAuxEqBudget] = 0u;
+        a[kAuxOutCount] = 0u;
+        a[kAuxEqTaken] = 0u;
+        a[kAuxNonFinite] = 0u;
+    }
+    for (int i = tid; i < kHistBins; i += blockDim.x) h[i] = 0u;
+}
+
+__global__ void proxy_fill_all_multi_kernel(int* __restrict__ cand_ids,
+                                            uint32_t* __restrict__ aux,
+                                            int vocab, int k_cap, int B) {
+    const int r = blockIdx.y;
+    if (r >= B) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vocab) cand_ids[size_t(r) * k_cap + i] = i;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        uint32_t* a = aux + size_t(r) * kAuxInts;
+        a[kAuxOutCount] = static_cast<uint32_t>(vocab);
+        a[kAuxNonFinite] = 0u;
+    }
+}
+
+__device__ __forceinline__ int expand_nibble_pm1(uint32_t nib) {
+    // Branchless 4-bit mask -> 4 packed signed int8 bytes in {-1 (0xFF), +1 (0x01)} with zero SMEM conflicts.
+    const uint32_t v = (nib * 0x00204081u) & 0x01010101u;
+    return static_cast<int>(((0x01010101u - v) * 0xFEu) | 0x01010101u);
+}
+
+template <int BITS, int NT>
+__global__ void proxy_gemv_dp4a_multi_kernel(const void* __restrict__ codes_v,
+                                             const __half* __restrict__ scales,
+                                             const int8_t* __restrict__ xq,
+                                             const __half2* __restrict__ xds,
+                                             float* __restrict__ scores,
+                                             uint32_t* __restrict__ aux,
+                                             int K, int vocab) {
+    extern __shared__ uint8_t smem_raw[];
+    const int n_groups = K >> 5;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Layout: s_xq [NT * K bytes, 16-byte aligned] | s_dx [NT * n_groups floats]
+    int4* s_xq4 = reinterpret_cast<int4*>(smem_raw);
+    const size_t xq_bytes = size_t(NT) * K;
+    float* s_dx = reinterpret_cast<float*>(smem_raw + ((xq_bytes + 15u) & ~size_t(15u)));
+
+    const int n_int4 = (NT * K) >> 4;
+    const int4* g_xq4 = reinterpret_cast<const int4*>(xq);
+    for (int i = tid; i < n_int4; i += blockDim.x) {
+        s_xq4[i] = g_xq4[i];
+    }
+    const int n_ds = NT * n_groups;
+    for (int i = tid; i < n_ds; i += blockDim.x) {
+        s_dx[i] = __low2float(xds[i]);
+    }
+    __syncthreads();
+
+    float local_max[NT];
+    float local_min[NT];
+    uint32_t local_nf_mask = 0u;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        local_max[t] = -INFINITY;
+        local_min[t] = INFINITY;
+    }
+
+    const int row_step = gridDim.x * 4;
+    const int g_int4_stride = n_groups << 1; // 2 int4 (32 bytes) per group of 32
+    for (int row = blockIdx.x * 4 + warp; row < vocab; row += row_step) {
+        float acc[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+        const size_t base = size_t(row) * n_groups;
+        for (int g = lane; g < n_groups; g += 32) {
+            const float sc = __half2float(scales[base + g]);
+            if constexpr (BITS == 1) {
+                const uint32_t m0 = static_cast<const uint32_t*>(codes_v)[base + g];
+                const int w0 = expand_nibble_pm1(m0 & 15u);
+                const int w1 = expand_nibble_pm1((m0 >> 4) & 15u);
+                const int w2 = expand_nibble_pm1((m0 >> 8) & 15u);
+                const int w3 = expand_nibble_pm1((m0 >> 12) & 15u);
+                const int w4 = expand_nibble_pm1((m0 >> 16) & 15u);
+                const int w5 = expand_nibble_pm1((m0 >> 20) & 15u);
+                const int w6 = expand_nibble_pm1((m0 >> 24) & 15u);
+                const int w7 = expand_nibble_pm1(m0 >> 28);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const int4 xv0 = s_xq4[t * g_int4_stride + (g << 1)];
+                    const int4 xv1 = s_xq4[t * g_int4_stride + (g << 1) + 1];
+                    int dot = __dp4a(w0, xv0.x, 0);
+                    dot = __dp4a(w1, xv0.y, dot);
+                    dot = __dp4a(w2, xv0.z, dot);
+                    dot = __dp4a(w3, xv0.w, dot);
+                    dot = __dp4a(w4, xv1.x, dot);
+                    dot = __dp4a(w5, xv1.y, dot);
+                    dot = __dp4a(w6, xv1.z, dot);
+                    dot = __dp4a(w7, xv1.w, dot);
+                    acc[t] = fmaf(sc * s_dx[t * n_groups + g], static_cast<float>(dot), acc[t]);
+                }
+            } else {
+                const uint2 m = static_cast<const uint2*>(codes_v)[base + g];
+                const uint32_t m0 = m.x, m1 = m.y;
+                // Unpack 4 nibbles (16 weights) per half-group to keep register pressure low -> 2x occupancy.
+                int d_tot[NT];
+                {
+                    const int a0 = expand_nibble_pm1(m0 & 15u),        b0 = expand_nibble_pm1(m1 & 15u);
+                    const int a1 = expand_nibble_pm1((m0 >> 4) & 15u), b1 = expand_nibble_pm1((m1 >> 4) & 15u);
+                    const int a2 = expand_nibble_pm1((m0 >> 8) & 15u), b2 = expand_nibble_pm1((m1 >> 8) & 15u);
+                    const int a3 = expand_nibble_pm1((m0 >> 12) & 15u), b3 = expand_nibble_pm1((m1 >> 12) & 15u);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const int4 xv0 = s_xq4[t * g_int4_stride + (g << 1)];
+                        int d0 = __dp4a(a0, xv0.x, 0);
+                        d0 = __dp4a(a1, xv0.y, d0);
+                        d0 = __dp4a(a2, xv0.z, d0);
+                        d0 = __dp4a(a3, xv0.w, d0);
+                        int d1 = __dp4a(b0, xv0.x, 0);
+                        d1 = __dp4a(b1, xv0.y, d1);
+                        d1 = __dp4a(b2, xv0.z, d1);
+                        d1 = __dp4a(b3, xv0.w, d1);
+                        d_tot[t] = d0 + (d1 << 1);
+                    }
+                }
+                {
+                    const int a4 = expand_nibble_pm1((m0 >> 16) & 15u), b4 = expand_nibble_pm1((m1 >> 16) & 15u);
+                    const int a5 = expand_nibble_pm1((m0 >> 20) & 15u), b5 = expand_nibble_pm1((m1 >> 20) & 15u);
+                    const int a6 = expand_nibble_pm1((m0 >> 24) & 15u), b6 = expand_nibble_pm1((m1 >> 24) & 15u);
+                    const int a7 = expand_nibble_pm1(m0 >> 28),         b7 = expand_nibble_pm1(m1 >> 28);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const int4 xv1 = s_xq4[t * g_int4_stride + (g << 1) + 1];
+                        int d0 = __dp4a(a4, xv1.x, 0);
+                        d0 = __dp4a(a5, xv1.y, d0);
+                        d0 = __dp4a(a6, xv1.z, d0);
+                        d0 = __dp4a(a7, xv1.w, d0);
+                        int d1 = __dp4a(b4, xv1.x, 0);
+                        d1 = __dp4a(b5, xv1.y, d1);
+                        d1 = __dp4a(b6, xv1.z, d1);
+                        d1 = __dp4a(b7, xv1.w, d1);
+                        acc[t] = fmaf(sc * s_dx[t * n_groups + g], static_cast<float>(d_tot[t] + d0 + (d1 << 1)), acc[t]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float v = wp_sum(acc[t]);
+            if (lane == 0) {
+                scores[size_t(t) * vocab + row] = v;
+                if (isfinite(v)) {
+                    local_max[t] = fmaxf(local_max[t], v);
+                    local_min[t] = fminf(local_min[t], v);
+                } else {
+                    local_nf_mask |= (1u << t);
+                }
+            }
+        }
+    }
+
+    __shared__ float sm_max[4][NT];
+    __shared__ float sm_min[4][NT];
+    __shared__ uint32_t sm_nf[4];
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            sm_max[warp][t] = local_max[t];
+            sm_min[warp][t] = local_min[t];
+        }
+        sm_nf[warp] = local_nf_mask;
+    }
+    __syncthreads();
+    if (tid < NT) {
+        float bmax = -INFINITY, bmin = INFINITY;
+        uint32_t nf_all = 0u;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            bmax = fmaxf(bmax, sm_max[w][tid]);
+            bmin = fminf(bmin, sm_min[w][tid]);
+            nf_all |= sm_nf[w];
+        }
+        uint32_t* a = aux + size_t(tid) * kAuxInts;
+        if (isfinite(bmax)) atomicMax(&a[kAuxMaxOrd], f32_to_ord(bmax));
+        if (isfinite(bmin)) atomicMin(&a[kAuxMinOrd], f32_to_ord(bmin));
+        if ((nf_all >> tid) & 1u) atomicOr(&a[kAuxNonFinite], 1u);
+    }
+}
+
+__global__ void proxy_hist_multi_kernel(const float* __restrict__ scores,
+                                        const uint32_t* __restrict__ aux,
+                                        uint32_t* __restrict__ hist,
+                                        int vocab) {
+    const int r = blockIdx.y;
+    const float* sc = scores + size_t(r) * vocab;
+    const uint32_t* a = aux + size_t(r) * kAuxInts;
+    uint32_t* h = hist + size_t(r) * kHistBins;
+
+    __shared__ uint32_t sh[kHistBins];
+    for (int i = threadIdx.x; i < kHistBins; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+
+    const float hi = ord_to_f32(a[kAuxMaxOrd]);
+    const float raw_lo = ord_to_f32(a[kAuxMinOrd]);
+    const float lo = fmaxf(raw_lo, hi - 64.0f);
+    const float inv_span = (hi > lo) ? (float(kHistBins - 1) / (hi - lo)) : 0.0f;
+
+    const int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < vocab; row += stride) {
+        const float v = sc[row];
+        int bin = kHistBins - 1;
+        if (isfinite(v) && inv_span > 0.0f) {
+            bin = __float2int_rd((v - lo) * inv_span);
+            bin = max(0, min(kHistBins - 1, bin));
+        }
+        atomicAdd(&sh[bin], 1u);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHistBins; i += blockDim.x) {
+        if (sh[i]) atomicAdd(&h[i], sh[i]);
+    }
+}
+
+__global__ void proxy_find_cut_multi_kernel(const uint32_t* __restrict__ hist,
+                                            uint32_t* __restrict__ aux,
+                                            int k_cand) {
+    static_assert(kHistBins % 256 == 0, "kHistBins must be a multiple of 256");
+    constexpr int kPerThread = kHistBins / 256;
+    const int r = blockIdx.x;
+    const uint32_t* h = hist + size_t(r) * kHistBins;
+    uint32_t* a = aux + size_t(r) * kAuxInts;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    uint32_t csum = 0u;
+    #pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+        csum += h[(kHistBins - 1) - (tid * kPerThread + i)];
+    }
+    uint32_t wsum = csum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, wsum, off);
+        if (lane >= off) wsum += up;
+    }
+    __shared__ uint32_t sm_w[8];
+    __shared__ uint32_t sm_woff[8];
+    if (lane == 31) sm_w[warp] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t run = 0u;
+        for (int w = 0; w < 8; ++w) {
+            sm_woff[w] = run;
+            run += sm_w[w];
+        }
+    }
+    __syncthreads();
+    const uint32_t end_above = sm_woff[warp] + wsum;
+    const uint32_t start_above = end_above - csum;
+    const uint32_t target = static_cast<uint32_t>(k_cand);
+    if (target == 0u) {
+        if (tid == 0) {
+            a[kAuxCutBin] = kHistBins - 1;
+            a[kAuxEqBudget] = 0u;
+        }
+        return;
+    }
+    if (start_above < target && end_above >= target) {
+        uint32_t above = start_above;
+        for (int i = 0; i < kPerThread; ++i) {
+            const int b = (kHistBins - 1) - (tid * kPerThread + i);
+            const uint32_t c = h[b];
+            if (above + c >= target) {
+                a[kAuxCutBin] = static_cast<uint32_t>(b);
+                a[kAuxEqBudget] = target - above;
+                return;
+            }
+            above += c;
+        }
+    } else if (tid == 255 && end_above < target) {
+        a[kAuxCutBin] = 0u;
+        a[kAuxEqBudget] = target;
+    }
+}
+
+__global__ void proxy_collect_multi_kernel(const float* __restrict__ scores,
+                                           uint32_t* __restrict__ aux,
+                                           int* __restrict__ cand_ids,
+                                           int vocab, int k_cand, int k_cap) {
+    const int r = blockIdx.y;
+    const float* sc = scores + size_t(r) * vocab;
+    uint32_t* a = aux + size_t(r) * kAuxInts;
+    int* cids = cand_ids + size_t(r) * k_cap;
+
+    const float hi = ord_to_f32(a[kAuxMaxOrd]);
+    const float raw_lo = ord_to_f32(a[kAuxMinOrd]);
+    const float lo = fmaxf(raw_lo, hi - 64.0f);
+    const float inv_span = (hi > lo) ? (float(kHistBins - 1) / (hi - lo)) : 0.0f;
+    const int cut_bin = static_cast<int>(a[kAuxCutBin]);
+    const uint32_t eq_budget = a[kAuxEqBudget];
+
+    const int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < vocab; row += stride) {
+        const float v = sc[row];
+        int bin = kHistBins - 1;
+        if (isfinite(v) && inv_span > 0.0f) {
+            bin = __float2int_rd((v - lo) * inv_span);
+            bin = max(0, min(kHistBins - 1, bin));
+        }
+        bool take = (bin > cut_bin);
+        if (!take && bin == cut_bin) {
+            take = (atomicAdd(&a[kAuxEqTaken], 1u) < eq_budget);
+        }
+        if (take) {
+            const uint32_t pos = atomicAdd(&a[kAuxOutCount], 1u);
+            if (pos < static_cast<uint32_t>(k_cand)) {
+                cids[pos] = row;
+            }
+        }
+    }
+}
+
+__global__ void reduce_top20_candidates_multi_stage1(const int* __restrict__ cand_ids,
+                                                     const float* __restrict__ cand_scores,
+                                                     const uint32_t* __restrict__ aux,
+                                                     int k_cap, int k_eff,
+                                                     uint64_t* __restrict__ out) {
+    using Sort = cub::BlockRadixSort<uint64_t, 128, 8>;
+    __shared__ typename Sort::TempStorage storage;
+    const int r = blockIdx.y;
+    const uint32_t* a = aux + size_t(r) * kAuxInts;
+    const int* cids = cand_ids + size_t(r) * k_cap;
+    const float* csc = cand_scores + size_t(r) * k_cap;
+    const int n_cand = min(static_cast<int>(a[kAuxOutCount]), k_eff);
+    uint64_t items[8];
+    for (int i = 0; i < 8; ++i) {
+        const int idx = blockIdx.x * top_tile + threadIdx.x + 128 * i;
+        items[i] = (idx < n_cand) ? rank_logit(csc[idx], static_cast<unsigned>(cids[idx])) : 0ull;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(items);
+    if (threadIdx.x < shortlist) {
+        out[(size_t(r) * gridDim.x + blockIdx.x) * shortlist + threadIdx.x] = items[0];
+    }
+}
+
+__global__ void unpack_top20_candidates_multi_kernel(const uint64_t* __restrict__ keys,
+                                                     const uint32_t* __restrict__ aux,
+                                                     RankedLogit* __restrict__ out) {
+    const int r = blockIdx.x;
+    const int i = threadIdx.x;
+    if (i >= shortlist) return;
+    const uint32_t* a = aux + size_t(r) * kAuxInts;
+    const uint64_t key = keys[size_t(r) * shortlist + i];
+    if (a[kAuxNonFinite] || !key || key == UINT64_MAX) {
+        out[size_t(r) * shortlist + i] = {-1, 0.0f};
+        return;
+    }
+    const int id = static_cast<int>(~static_cast<unsigned>(key));
+    const uint32_t ord = static_cast<uint32_t>(key >> 32);
+    out[size_t(r) * shortlist + i] = {id, ord_to_f32(ord)};
+}
+
 } // namespace head_proxy_detail
 
 struct HeadProxy {
@@ -537,6 +915,7 @@ struct HeadProxy {
     int width = 0;     // K (multiple of 32, <= 4096 for smem fast path)
     int vocab = 0;
     int k_cand = 0;
+    int max_batch = 1;
     int sm_count = 0;
     void* d_codes = nullptr;
     __half* d_scales = nullptr;
@@ -554,13 +933,15 @@ struct HeadProxy {
 
     bool ready() const { return d_codes != nullptr && bits > 0; }
 
-    static size_t estimate_bytes(int bits_, int width_, int vocab_, int k_cand_) {
+    static size_t estimate_bytes(int bits_, int width_, int vocab_, int k_cand_,
+                                 int max_batch_ = 1, bool own_scores = true) {
         const size_t n_groups = static_cast<size_t>(width_ >> 5);
         const size_t code_bytes = size_t(vocab_) * n_groups * (bits_ == 1 ? sizeof(uint32_t) : sizeof(uint2));
         const size_t scale_bytes = size_t(vocab_) * n_groups * sizeof(__half);
-        const size_t work_bytes = size_t(vocab_) * sizeof(float) +
-                                  size_t(k_cand_) * (sizeof(int) + sizeof(float)) +
-                                  size_t(head_proxy_detail::kHistBins + head_proxy_detail::kAuxInts) * sizeof(uint32_t);
+        const size_t score_bytes = own_scores ? (size_t(vocab_) * sizeof(float)) : 0;
+        const size_t work_bytes = score_bytes +
+                                  size_t(max_batch_) * size_t(k_cand_) * (sizeof(int) + sizeof(float)) +
+                                  size_t(max_batch_) * size_t(head_proxy_detail::kHistBins + head_proxy_detail::kAuxInts) * sizeof(uint32_t);
         return code_bytes + scale_bytes + work_bytes;
     }
 
@@ -576,13 +957,15 @@ struct HeadProxy {
         fr(d_cand_ids);
         fr(d_cand_scores);
         bits = width = vocab = k_cand = 0;
+        max_batch = 1;
         bytes = 0;
     }
 
     // Build proxy in slices using caller-supplied dequant callback:
     //   dequant_slice(int row0, int rn, float* d_tmp_f32, cudaStream_t s)
     template <typename DequantFn>
-    void init(int bits_, int width_, int vocab_, int k_cand_, cudaStream_t stream, DequantFn&& dequant_slice) {
+    void init(int bits_, int width_, int vocab_, int k_cand_, cudaStream_t stream, DequantFn&& dequant_slice,
+              int max_batch_ = 1, bool own_scores = true) {
         release();
         if ((bits_ != 1 && bits_ != 2) || width_ <= 0 || (width_ % 32) != 0 || width_ > 4096 || vocab_ <= 0) {
             return;
@@ -596,6 +979,7 @@ struct HeadProxy {
         width = width_;
         vocab = vocab_;
         k_cand = std::clamp(k_cand_, 64, vocab_);
+        max_batch = std::clamp(max_batch_, 1, 8);
 
 #ifndef STRATA_USE_HIP
         int cc_maj = 0, cc_min = 0;
@@ -625,12 +1009,14 @@ struct HeadProxy {
         try {
             alloc(&d_codes, code_bytes, "codes");
             alloc(&d_scales, scale_bytes, "scales");
-            alloc(&d_proxy_scores, size_t(vocab) * sizeof(float), "scores");
-            alloc(&d_aux, head_proxy_detail::kAuxInts * sizeof(uint32_t), "aux");
-            alloc(&d_hist, head_proxy_detail::kHistBins * sizeof(uint32_t), "hist");
-            alloc(&d_cand_ids, size_t(k_cand) * sizeof(int), "cand_ids");
-            alloc(&d_cand_scores, size_t(k_cand) * sizeof(float), "cand_scores");
-            bytes = estimate_bytes(bits, width, vocab, k_cand);
+            if (own_scores) {
+                alloc(&d_proxy_scores, size_t(vocab) * sizeof(float), "scores");
+            }
+            alloc(&d_aux, size_t(max_batch) * head_proxy_detail::kAuxInts * sizeof(uint32_t), "aux");
+            alloc(&d_hist, size_t(max_batch) * head_proxy_detail::kHistBins * sizeof(uint32_t), "hist");
+            alloc(&d_cand_ids, size_t(max_batch) * size_t(k_cand) * sizeof(int), "cand_ids");
+            alloc(&d_cand_scores, size_t(max_batch) * size_t(k_cand) * sizeof(float), "cand_scores");
+            bytes = estimate_bytes(bits, width, vocab, k_cand, max_batch, own_scores);
 
             constexpr int kSlice = 4096;
             const int slice_rows = std::min(kSlice, vocab);
@@ -662,7 +1048,8 @@ struct HeadProxy {
     }
 
     // Populate d_cand_ids[0..n_cand) with the top k_cand candidate row indices.
-    void shortlist_candidates(const float* d_x, cudaStream_t stream) const {
+    void shortlist_candidates(const float* d_x, cudaStream_t stream, float* external_scores = nullptr) const {
+        float* scores_buf = external_scores ? external_scores : d_proxy_scores;
         if (vocab <= k_cand) {
             head_proxy_detail::proxy_fill_all_kernel<<<(vocab + 255) / 256, 256, 0, stream>>>(
                 d_cand_ids, d_aux, vocab);
@@ -676,19 +1063,58 @@ struct HeadProxy {
         const int grid = std::min((vocab + 3) / 4, sm_count * 12);
         if (bits == 1) {
             head_proxy_detail::proxy_gemv_smem_kernel<1><<<grid, 128, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                d_codes, d_scales, d_x, scores_buf, d_aux, width, vocab);
         } else {
             head_proxy_detail::proxy_gemv_smem_kernel<2><<<grid, 128, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_proxy_scores, d_aux, width, vocab);
+                d_codes, d_scales, d_x, scores_buf, d_aux, width, vocab);
         }
         const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
-        head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_hist, vocab);
+        head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(scores_buf, d_aux, d_hist, vocab);
         if (head_proxy_detail::proxy_opt_enabled()) {
             head_proxy_detail::proxy_find_cut_parallel_kernel<<<1, 256, 0, stream>>>(d_hist, d_aux, k_cand);
         } else {
             head_proxy_detail::proxy_find_cut_kernel<<<1, 1, 0, stream>>>(d_hist, d_aux, k_cand);
         }
-        head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(d_proxy_scores, d_aux, d_cand_ids, vocab, k_cand);
+        head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(scores_buf, d_aux, d_cand_ids, vocab, k_cand);
+    }
+
+    // Batched multi-row (B = 1..max_batch <= 8) shortlist using Q8_1 x 1-bit/2-bit __dp4a GEMV.
+    // Reuses caller's `scores_buf` (size >= B * vocab floats, e.g. d_logits) for zero extra VRAM.
+    void shortlist_candidates_multi(const int8_t* d_xq, const __half2* d_xds, int B, int k_eff,
+                                    float* scores_buf, cudaStream_t stream) const {
+        const int k_use = std::clamp(k_eff, 64, k_cand);
+        if (vocab <= k_use) {
+            head_proxy_detail::proxy_fill_all_multi_kernel<<<dim3((vocab + 255) / 256, B), 256, 0, stream>>>(
+                d_cand_ids, d_aux, vocab, k_cand, B);
+            return;
+        }
+        head_proxy_detail::proxy_reset_aux_multi_kernel<<<B, 256, 0, stream>>>(d_aux, d_hist, B);
+        const int n_groups = width >> 5;
+        const size_t xq_bytes = (size_t(B) * width + 15u) & ~size_t(15u);
+        const size_t smem_bytes = xq_bytes + size_t(B) * n_groups * sizeof(float);
+        const int grid = std::min((vocab + 3) / 4, sm_count * 12);
+        auto launch_gemv = [&](auto bits_tag) {
+            constexpr int BT = decltype(bits_tag)::value;
+            switch (B) {
+                case 1: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 1><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 2: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 2><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 3: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 3><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 4: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 4><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 5: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 5><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 6: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 6><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 7: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 7><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                case 8: head_proxy_detail::proxy_gemv_dp4a_multi_kernel<BT, 8><<<grid, 128, smem_bytes, stream>>>(d_codes, d_scales, d_xq, d_xds, scores_buf, d_aux, width, vocab); break;
+                default: break;
+            }
+        };
+        if (bits == 1) launch_gemv(std::integral_constant<int, 1>{});
+        else launch_gemv(std::integral_constant<int, 2>{});
+
+        const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
+        head_proxy_detail::proxy_hist_multi_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(scores_buf, d_aux, d_hist, vocab);
+        head_proxy_detail::proxy_find_cut_multi_kernel<<<B, 256, 0, stream>>>(d_hist, d_aux, k_use);
+        head_proxy_detail::proxy_collect_multi_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(
+            scores_buf, d_aux, d_cand_ids, vocab, k_use, k_cand);
     }
 
     void argmax_candidates(int* d_out_id, cudaStream_t stream) const {
@@ -710,6 +1136,24 @@ struct HeadProxy {
         }
         head_proxy_detail::unpack_top20_candidates_kernel<<<1, shortlist, 0, stream>>>(
             keys, d_cand_ids, d_cand_scores, d_aux, k_cand, out);
+    }
+
+    void top20_candidates_multi(int B, int k_eff, uint64_t* keys, uint64_t* next,
+                                RankedLogit* out, cudaStream_t stream) const {
+        const int k_use = std::clamp(k_eff, 64, k_cand);
+        int tiles = (k_use + top_tile - 1) / top_tile;
+        head_proxy_detail::reduce_top20_candidates_multi_stage1<<<dim3(tiles, B), 128, 0, stream>>>(
+            d_cand_ids, d_cand_scores, d_aux, k_cand, k_use, keys);
+        while (tiles > 1) {
+            const int count = tiles * shortlist;
+            tiles = (count + top_tile - 1) / top_tile;
+            reduce_top20<false><<<dim3(tiles, B), 128, 0, stream>>>(nullptr, keys, count, next);
+            auto* tmp = keys;
+            keys = next;
+            next = tmp;
+        }
+        head_proxy_detail::unpack_top20_candidates_multi_kernel<<<B, shortlist, 0, stream>>>(
+            keys, d_aux, out);
     }
 };
 

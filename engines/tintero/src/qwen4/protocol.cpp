@@ -13,6 +13,8 @@
 #include <coroutine>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -106,7 +108,7 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     int limit = 0;
-    std::vector<int> prompt, stops;
+    std::vector<int> prompt, stops, ban_tokens;
     SampleCfg sampling;
     int64_t seed = -1;
     int logprobs = -1;
@@ -165,15 +167,21 @@ struct Session {
     // before the end (0 when the prompt is a single chunk). Empty when nothing can be restored.
     struct Prefix {
         std::vector<int> tokens;
+        std::vector<int> gen_tokens;
         size_t boundary = 0;
+        bool has_prompt_end = true;
         Vec logits;
         std::vector<std::array<int, 3>> positions;
+        std::vector<std::array<int, 3>> gen_positions;
         std::vector<ImageKey> images;
         GpuModel::PrefixSnapshot snapshot;
 
         size_t bytes() const {
-            return sizeof(Prefix) + tokens.capacity() * sizeof(int) + logits.capacity() * sizeof(float) +
-                   positions.capacity() * sizeof(positions[0]) + images.capacity() * sizeof(ImageKey) +
+            return sizeof(Prefix) + tokens.capacity() * sizeof(int) + gen_tokens.capacity() * sizeof(int) +
+                   logits.capacity() * sizeof(float) +
+                   positions.capacity() * sizeof(positions[0]) +
+                   gen_positions.capacity() * sizeof(gen_positions[0]) +
+                   images.capacity() * sizeof(ImageKey) +
                    snapshot.data.capacity();
         }
     };
@@ -189,6 +197,395 @@ struct Session {
     std::list<std::pair<Variant, Prefix>> saved_prefixes;
     std::optional<Variant> resident_prefix;
     uint64_t cpu_lora_generation = 0;
+
+    // Multi-conversation host-RAM prefix archive for serial serve mode:
+    // prevents short side requests (e.g. chat UI auto-title) from wiping a long conversation's KV+SSM cache,
+    // and pins reusable system-prompt anchors so every New Chat gets an instant ~99% cache hit.
+    struct ParkedPrefix {
+        Prefix prefix;
+        std::shared_ptr<const std::vector<uint8_t>> parked;
+        bool ablate = false;
+        uint64_t used = 0;
+        bool is_anchor = false;
+        size_t bytes() const { return prefix.bytes() + (parked ? parked->capacity() : 0); }
+    };
+    std::vector<ParkedPrefix> parked_prefixes;
+    size_t prefix_park_budget = size_t(2048) << 20;
+    uint64_t prefix_park_clock = 0;
+    std::string anchor_disk_dir;
+    uint64_t anchor_disk_sig = 0;
+    size_t anchor_disk_max = 6;
+    static constexpr size_t kMaxParkedPrefixes = 8;
+    static constexpr size_t kMaxAnchorPrefixes = 5;
+    static constexpr size_t kMinParkTokens = 512;
+    static constexpr size_t kMinAnchorTokens = 128;
+    static constexpr size_t kMaxAnchorTokens = 32768;
+
+    struct DiskAnchorHeader {
+        uint64_t magic = 0x5134414E43483031ULL; // "Q4ANCH01"
+        uint32_t version = 1;
+        uint32_t ablate = 0;
+        uint64_t engine_sig = 0;
+        uint64_t tokens_hash = 0;
+        uint64_t n_tokens = 0;
+        uint64_t parked_bytes = 0;
+    };
+
+    static uint64_t hash_tokens_fnv1a(const int* toks, size_t n) {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= uint64_t(uint32_t(toks[i]));
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    std::string disk_anchor_path(uint64_t tok_hash, bool ablate) const {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "anchor_%016llx_%016llx_%d.bin",
+                      static_cast<unsigned long long>(anchor_disk_sig),
+                      static_cast<unsigned long long>(tok_hash),
+                      ablate ? 1 : 0);
+        return (std::filesystem::path(anchor_disk_dir) / buf).string();
+    }
+
+    void evict_for_anchor(size_t total_need) {
+        auto count_anchors = [&]() {
+            size_t c = 0;
+            for (const auto& e : parked_prefixes) if (e.is_anchor) ++c;
+            return c;
+        };
+        while (count_anchors() >= kMaxAnchorPrefixes) {
+            auto oldest = parked_prefixes.end();
+            for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
+                if (it->is_anchor && (oldest == parked_prefixes.end() || it->used < oldest->used)) oldest = it;
+            }
+            if (oldest == parked_prefixes.end()) break;
+            parked_prefixes.erase(oldest);
+        }
+        while (!parked_prefixes.empty() &&
+               (parked_prefixes.size() >= kMaxParkedPrefixes ||
+                parked_prefixes_bytes() + total_need > prefix_park_budget)) {
+            auto victim = parked_prefixes.end();
+            for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
+                if (it->is_anchor) continue;
+                const size_t lt = std::max(it->prefix.tokens.size(), it->prefix.gen_tokens.size());
+                if (lt > 32768) continue;
+                if (victim == parked_prefixes.end() || it->used < victim->used) victim = it;
+            }
+            if (victim == parked_prefixes.end()) break;
+            parked_prefixes.erase(victim);
+        }
+    }
+
+    void persist_disk_anchor(const std::vector<int>& tokens, const std::vector<uint8_t>& data, bool ablate) const {
+        if (anchor_disk_dir.empty() || !anchor_disk_sig || anchor_disk_max == 0 || tokens.empty() || data.empty()) return;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(anchor_disk_dir, ec);
+        if (ec) return;
+        const uint64_t tok_hash = hash_tokens_fnv1a(tokens.data(), tokens.size());
+        const fs::path final_path = disk_anchor_path(tok_hash, ablate);
+        const fs::path tmp_path = final_path.string() + ".tmp";
+        DiskAnchorHeader hdr;
+        hdr.ablate = ablate ? 1u : 0u;
+        hdr.engine_sig = anchor_disk_sig;
+        hdr.tokens_hash = tok_hash;
+        hdr.n_tokens = tokens.size();
+        hdr.parked_bytes = data.size();
+        std::vector<int32_t> tok32(tokens.size());
+        for (size_t i = 0; i < tokens.size(); ++i) tok32[i] = static_cast<int32_t>(tokens[i]);
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(tok32.data()), static_cast<std::streamsize>(tok32.size() * sizeof(int32_t)));
+            out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            if (!out.good()) {
+                out.close();
+                fs::remove(tmp_path, ec);
+                return;
+            }
+        }
+        fs::rename(tmp_path, final_path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return;
+        }
+        // Prune oldest anchor files beyond anchor_disk_max.
+        std::vector<std::pair<fs::file_time_type, fs::path>> files;
+        for (const auto& entry : fs::directory_iterator(anchor_disk_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const auto name = entry.path().filename().string();
+            if (name.starts_with("anchor_") && name.ends_with(".bin")) {
+                files.push_back({entry.last_write_time(ec), entry.path()});
+            }
+        }
+        if (files.size() > anchor_disk_max) {
+            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t i = 0; i + anchor_disk_max < files.size(); ++i) {
+                fs::remove(files[i].second, ec);
+            }
+        }
+    }
+
+    bool load_disk_anchor(const std::vector<int>& prompt, size_t sys_end, bool ablate) {
+        if (anchor_disk_dir.empty() || !anchor_disk_sig || anchor_disk_max == 0 ||
+            sys_end < kMinAnchorTokens || sys_end > kMaxAnchorTokens || sys_end >= prompt.size()) return false;
+        if (has_matching_anchor(prompt, sys_end, ablate)) return false;
+        namespace fs = std::filesystem;
+        const uint64_t tok_hash = hash_tokens_fnv1a(prompt.data(), sys_end);
+        const fs::path fpath = disk_anchor_path(tok_hash, ablate);
+        std::error_code ec;
+        if (!fs::is_regular_file(fpath, ec)) return false;
+        const auto fsize = fs::file_size(fpath, ec);
+        if (ec || fsize <= sizeof(DiskAnchorHeader)) return false;
+        const auto t0 = Clock::now();
+        std::ifstream in(fpath, std::ios::binary);
+        if (!in) return false;
+        DiskAnchorHeader hdr{};
+        if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+        if (hdr.magic != 0x5134414E43483031ULL || hdr.version != 1 ||
+            hdr.ablate != (ablate ? 1u : 0u) || hdr.engine_sig != anchor_disk_sig ||
+            hdr.tokens_hash != tok_hash || hdr.n_tokens != sys_end || hdr.parked_bytes == 0) {
+            return false;
+        }
+        const uint64_t expected_size = sizeof(DiskAnchorHeader) + hdr.n_tokens * sizeof(int32_t) + hdr.parked_bytes;
+        if (fsize != expected_size) return false;
+        const size_t meta_bytes = sizeof(Prefix) + sys_end * sizeof(int);
+        const size_t total_need = static_cast<size_t>(hdr.parked_bytes) + meta_bytes;
+        if (prefix_park_budget == 0 || total_need > prefix_park_budget / 2) return false;
+        std::vector<int32_t> tok32(sys_end);
+        if (!in.read(reinterpret_cast<char*>(tok32.data()), static_cast<std::streamsize>(tok32.size() * sizeof(int32_t)))) return false;
+        for (size_t i = 0; i < sys_end; ++i) {
+            if (tok32[i] != prompt[i]) return false;
+        }
+        auto data = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(hdr.parked_bytes));
+        if (!in.read(reinterpret_cast<char*>(data->data()), static_cast<std::streamsize>(hdr.parked_bytes))) return false;
+        evict_for_anchor(total_need);
+        if (parked_prefixes.size() >= kMaxParkedPrefixes || parked_prefixes_bytes() + total_need > prefix_park_budget) {
+            return false;
+        }
+        Prefix ap;
+        ap.tokens.assign(prompt.begin(), prompt.begin() + sys_end);
+        ap.has_prompt_end = true;
+        ap.boundary = 0;
+        const size_t parked_b = data->size();
+        parked_prefixes.push_back({std::move(ap), std::move(data), ablate, ++prefix_park_clock, true});
+        fs::last_write_time(fpath, fs::file_time_type::clock::now(), ec);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "qwen4 prefix: loaded disk anchor %zu tokens (%.1f MiB in %.0f ms, %zu slots)\n",
+                     sys_end, double(parked_b) / double(size_t(1) << 20), ms, parked_prefixes.size());
+        return true;
+    }
+
+    static size_t find_system_prompt_end(const std::vector<int>& prompt) {
+        // Qwen4 chat template marks the start of the first user turn with `<|im_start|>user\n` = {248045, 846, 198}.
+        if (prompt.size() <= kMinAnchorTokens + 3) return 0;
+        const size_t limit = std::min(prompt.size() - 3, kMaxAnchorTokens);
+        for (size_t i = kMinAnchorTokens; i <= limit; ++i) {
+            if (prompt[i] == 248045 && prompt[i + 1] == 846 && prompt[i + 2] == 198) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    bool has_matching_anchor(const std::vector<int>& prompt, size_t sys_end, bool ablate) const {
+        for (const auto& entry : parked_prefixes) {
+            if (entry.is_anchor && entry.ablate == ablate && entry.prefix.tokens.size() == sys_end &&
+                std::equal(entry.prefix.tokens.begin(), entry.prefix.tokens.end(), prompt.begin())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    size_t parked_prefixes_bytes() const {
+        size_t bytes = 0;
+        for (const auto& entry : parked_prefixes) bytes += entry.bytes();
+        return bytes;
+    }
+
+    size_t shared_prefix_for(const Prefix& p, const VisionPrompt& plan, const std::vector<ImageKey>& images,
+                             const std::vector<int>& prompt) const {
+        size_t shared = static_cast<size_t>(
+            std::mismatch(p.tokens.begin(), p.tokens.end(), prompt.begin(), prompt.end()).first - p.tokens.begin());
+        auto coordinates = [](const std::vector<std::array<int, 3>>& positions, size_t i) {
+            const int at = static_cast<int>(i);
+            return positions.empty() ? std::array<int, 3>{at, at, at} : positions[i];
+        };
+        for (size_t i = 0; i < shared; ++i) {
+            if (coordinates(p.positions, i) != coordinates(plan.positions, i)) {
+                shared = i;
+                break;
+            }
+        }
+        for (size_t k = 0; k < std::max(p.images.size(), images.size()); ++k) {
+            const ImageKey* a = k < p.images.size() ? &p.images[k] : nullptr;
+            const ImageKey* b = k < images.size() ? &images[k] : nullptr;
+            const size_t first = std::min(a ? size_t(a->first) : shared, b ? size_t(b->first) : shared);
+            if (first >= shared) break;
+            if (!a || !b || !(*a == *b)) {
+                shared = first;
+                break;
+            }
+        }
+        return shared;
+    }
+
+    size_t shared_gen_for(const Prefix& p, const VisionPrompt& plan, const std::vector<ImageKey>& images,
+                          const std::vector<int>& prompt) const {
+        if (p.gen_tokens.empty()) return 0;
+        size_t shared = static_cast<size_t>(
+            std::mismatch(p.gen_tokens.begin(), p.gen_tokens.end(), prompt.begin(), prompt.end()).first -
+            p.gen_tokens.begin());
+        auto coordinates = [](const std::vector<std::array<int, 3>>& positions, size_t i) {
+            const int at = static_cast<int>(i);
+            return positions.empty() ? std::array<int, 3>{at, at, at} : positions[i];
+        };
+        for (size_t i = 0; i < shared; ++i) {
+            if (coordinates(p.gen_positions, i) != coordinates(plan.positions, i)) {
+                shared = i;
+                break;
+            }
+        }
+        for (size_t k = 0; k < std::max(p.images.size(), images.size()); ++k) {
+            const ImageKey* a = k < p.images.size() ? &p.images[k] : nullptr;
+            const ImageKey* b = k < images.size() ? &images[k] : nullptr;
+            const size_t first = std::min(a ? size_t(a->first) : shared, b ? size_t(b->first) : shared);
+            if (first >= shared) break;
+            if (!a || !b || !(*a == *b)) {
+                shared = first;
+                break;
+            }
+        }
+        return shared;
+    }
+
+    size_t reusable_prefix_len(const Prefix& p, bool p_ablate, const Request& req, bool allow_boundary) const {
+        if ((p.tokens.empty() && p.gen_tokens.empty()) || p_ablate != req.ablate) return 0;
+        const size_t total = req.prompt.size();
+        const size_t shared = p.tokens.empty() ? 0 : shared_prefix_for(p, req.vision, req.images, req.prompt);
+        if (p.has_prompt_end && !p.logits.empty() && shared == total && p.tokens.size() == total) return total;
+        if (!p.gen_tokens.empty()) {
+            const size_t sg = shared_gen_for(p, req.vision, req.images, req.prompt);
+            if (sg && sg == p.gen_tokens.size() && total > sg) return sg;
+        }
+        if (p.has_prompt_end && shared && shared == p.tokens.size() && total > shared) return shared;
+        if (allow_boundary && p.boundary && shared >= p.boundary && total > p.boundary) return p.boundary;
+        return 0;
+    }
+
+    void park_live_prefix_if_worthy(bool keep_live = false) {
+        const size_t cur_toks = std::max(prefix.tokens.size(), prefix.gen_tokens.size());
+        if (!gpu_model || prefix_park_budget == 0 || cur_toks < kMinParkTokens) return;
+        // Tiered packing: prefer all checkpoints (PromptEnd + ChunkBoundary + GenEnd);
+        // if tight on budget for 100K-250K contexts, drop ChunkBoundary (-64 MiB), then drop PromptEnd (-128 MiB).
+        uint8_t masks[4] = {};
+        int n_masks = 0;
+        const uint8_t base_mask = (prefix.has_prompt_end ? GpuModel::kParkPromptEnd : 0) |
+                                  (!prefix.gen_tokens.empty() ? GpuModel::kParkGenEnd : 0);
+        if (prefix.boundary > 0) masks[n_masks++] = base_mask | GpuModel::kParkChunkBoundary;
+        if (base_mask) masks[n_masks++] = base_mask;
+        if (!prefix.gen_tokens.empty() && prefix.has_prompt_end) masks[n_masks++] = GpuModel::kParkGenEnd;
+        if (prefix.has_prompt_end && !prefix.gen_tokens.empty()) masks[n_masks++] = GpuModel::kParkPromptEnd;
+
+        uint8_t chosen_mask = 0;
+        size_t kv_bytes = 0;
+        size_t min_bytes = SIZE_MAX;
+        for (int mi = 0; mi < n_masks; ++mi) {
+            const size_t b = gpu_model->parked_prefix_bytes(masks[mi]);
+            if (!b) continue;
+            if (b < min_bytes) min_bytes = b;
+            if (b + prefix.bytes() <= prefix_park_budget) {
+                chosen_mask = masks[mi];
+                kv_bytes = b;
+                break;
+            }
+        }
+        if (!chosen_mask || !kv_bytes) {
+            if (min_bytes != SIZE_MAX) {
+                std::fprintf(stderr, "qwen4 prefix: skipped parking %zu tokens (need %.1f MiB > budget %.1f MiB)\n",
+                             cur_toks, double(min_bytes + prefix.bytes()) / double(size_t(1) << 20),
+                             double(prefix_park_budget) / double(size_t(1) << 20));
+            }
+            return;
+        }
+        const size_t total_need = kv_bytes + prefix.bytes();
+        // Evict short non-anchor prefixes first, then LRU non-anchors; protect pinned system-prompt anchors
+        // unless no non-anchor entries remain and a huge active conversation (>=8192 tok) needs the RAM.
+        while (!parked_prefixes.empty() &&
+               (parked_prefixes.size() >= kMaxParkedPrefixes ||
+                parked_prefixes_bytes() + total_need > prefix_park_budget)) {
+            auto victim = parked_prefixes.end();
+            for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
+                if (it->is_anchor) continue;
+                if (victim == parked_prefixes.end()) { victim = it; continue; }
+                const size_t la = std::max(it->prefix.tokens.size(), it->prefix.gen_tokens.size());
+                const size_t lb = std::max(victim->prefix.tokens.size(), victim->prefix.gen_tokens.size());
+                const bool short_a = la < 2048;
+                const bool short_b = lb < 2048;
+                if (short_a != short_b ? short_a : (it->used < victim->used)) victim = it;
+            }
+            if (victim == parked_prefixes.end()) {
+                if (cur_toks < 8192) return;
+                victim = std::min_element(parked_prefixes.begin(), parked_prefixes.end(),
+                    [](const ParkedPrefix& a, const ParkedPrefix& b) { return a.used < b.used; });
+            }
+            const size_t victim_toks = std::max(victim->prefix.tokens.size(), victim->prefix.gen_tokens.size());
+            if (!victim->is_anchor && cur_toks < 2048 && victim_toks > cur_toks) return;
+            parked_prefixes.erase(victim);
+        }
+        auto data = gpu_model->park_prefix(chosen_mask, keep_live);
+        if (data.empty()) return;
+        Prefix moved = keep_live ? prefix : std::move(prefix);
+        if (!(chosen_mask & GpuModel::kParkChunkBoundary)) moved.boundary = 0;
+        if (!(chosen_mask & GpuModel::kParkPromptEnd)) {
+            moved.has_prompt_end = false;
+            moved.logits.clear();
+        }
+        if (!(chosen_mask & GpuModel::kParkGenEnd)) {
+            moved.gen_tokens.clear();
+            moved.gen_positions.clear();
+        }
+        const size_t parked_mib_b = data.size();
+        const size_t n_toks = std::max(moved.tokens.size(), moved.gen_tokens.size());
+        parked_prefixes.push_back({std::move(moved),
+                                   std::make_shared<const std::vector<uint8_t>>(std::move(data)),
+                                   prefix_ablate, ++prefix_park_clock, false});
+        if (!keep_live) prefix = {};
+        std::fprintf(stderr, "qwen4 prefix: parked %zu tokens (%.1f MiB, mask=0x%x, boundary=%zu, %zu slots)\n",
+                     n_toks, double(parked_mib_b) / double(size_t(1) << 20), unsigned(chosen_mask),
+                     parked_prefixes.back().prefix.boundary, parked_prefixes.size());
+    }
+
+    void save_system_anchor(const std::vector<int>& prompt, size_t anchor_end, bool ablate) {
+        if (!gpu_model || prefix_park_budget == 0 || anchor_end < kMinAnchorTokens || anchor_end > kMaxAnchorTokens) return;
+        if (has_matching_anchor(prompt, anchor_end, ablate)) return;
+        gpu_model->save_prefix(GpuModel::PrefixPoint::PromptEnd);
+        const size_t kv_bytes = gpu_model->parked_prefix_bytes(GpuModel::kParkPromptEnd);
+        const size_t meta_bytes = sizeof(Prefix) + anchor_end * sizeof(int);
+        const size_t total_need = kv_bytes + meta_bytes;
+        if (!kv_bytes || total_need > prefix_park_budget / 2) return;
+        evict_for_anchor(total_need);
+        if (parked_prefixes.size() >= kMaxParkedPrefixes || parked_prefixes_bytes() + total_need > prefix_park_budget) {
+            return;
+        }
+        auto data = gpu_model->park_prefix(GpuModel::kParkPromptEnd, /*keep_live=*/true);
+        if (data.empty()) return;
+        Prefix ap;
+        ap.tokens.assign(prompt.begin(), prompt.begin() + anchor_end);
+        ap.has_prompt_end = true;
+        ap.boundary = 0;
+        const size_t parked_b = data.size();
+        persist_disk_anchor(ap.tokens, data, ablate);
+        parked_prefixes.push_back({std::move(ap),
+                                   std::make_shared<const std::vector<uint8_t>>(std::move(data)),
+                                   ablate, ++prefix_park_clock, true});
+        std::fprintf(stderr, "qwen4 prefix: saved system anchor %zu tokens (%.1f MiB, %zu slots)\n",
+                     anchor_end, double(parked_b) / double(size_t(1) << 20), parked_prefixes.size());
+    }
 
     size_t saved_prefix_bytes() const {
         size_t bytes = 0;
@@ -243,30 +640,7 @@ struct Session {
     // after it, so both are compared up to the first difference.
     size_t shared_prefix(const VisionPrompt& plan, const std::vector<ImageKey>& images,
                          const std::vector<int>& prompt) const {
-        size_t shared = static_cast<size_t>(
-            std::mismatch(prefix.tokens.begin(), prefix.tokens.end(), prompt.begin(), prompt.end()).first - prefix.tokens.begin());
-        auto coordinates = [](const std::vector<std::array<int, 3>>& positions, size_t i) {
-            const int at = static_cast<int>(i);
-            return positions.empty() ? std::array<int, 3>{at, at, at} : positions[i];
-        };
-        for (size_t i = 0; i < shared; ++i) {
-            if (coordinates(prefix.positions, i) != coordinates(plan.positions, i)) {
-                shared = i;
-                break;
-            }
-        }
-        // Pictures are in prompt order, so the first one that differs ends the shared part.
-        for (size_t k = 0; k < std::max(prefix.images.size(), images.size()); ++k) {
-            const ImageKey* a = k < prefix.images.size() ? &prefix.images[k] : nullptr;
-            const ImageKey* b = k < images.size() ? &images[k] : nullptr;
-            const size_t first = std::min(a ? size_t(a->first) : shared, b ? size_t(b->first) : shared);
-            if (first >= shared) break;
-            if (!a || !b || !(*a == *b)) {
-                shared = first;
-                break;
-            }
-        }
-        return shared;
+        return shared_prefix_for(prefix, plan, images, prompt);
     }
 
     bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
@@ -332,6 +706,68 @@ struct Session {
                 prefix = std::move(found->second);
                 saved_prefixes.erase(found);
             }
+        } else if (cache && !archive && rid.empty() && prefix_park_budget > 0) {
+            // Check whether a parked conversation or pinned system-prompt anchor matches strictly deeper
+            // than the currently resident prefix.
+            const size_t live_match = reusable_prefix_len(prefix, prefix_ablate, req, true);
+            auto best_it = parked_prefixes.end();
+            size_t best_match = live_match;
+            for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
+                const size_t m = reusable_prefix_len(it->prefix, it->ablate, req, true);
+                if (m > best_match) {
+                    best_match = m;
+                    best_it = it;
+                }
+            }
+            // If no RAM cache beats the prompt's system-prompt prefix, try loading a persisted disk anchor
+            // (instant ~0.1s NVMe reload after server restart or idle auto-unload).
+            const size_t disk_sys_end = find_system_prompt_end(req.prompt);
+            const bool disk_imgs_ok = std::all_of(req.images.begin(), req.images.end(),
+                [&](const ImageKey& ik) { return size_t(ik.first) >= disk_sys_end; });
+            if (disk_sys_end > best_match && disk_imgs_ok && load_disk_anchor(req.prompt, disk_sys_end, req.ablate)) {
+                // Re-scan parked_prefixes since load_disk_anchor may have reallocated the vector.
+                best_it = parked_prefixes.end();
+                best_match = live_match;
+                for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
+                    const size_t m = reusable_prefix_len(it->prefix, it->ablate, req, true);
+                    if (m > best_match) {
+                        best_match = m;
+                        best_it = it;
+                    }
+                }
+            }
+            if (best_it != parked_prefixes.end()) {
+                const bool was_anchor = best_it->is_anchor;
+                auto restored_parked = best_it->parked;
+                Prefix restored_prefix = was_anchor ? best_it->prefix : std::move(best_it->prefix);
+                const bool restored_ablate = best_it->ablate;
+                if (was_anchor) {
+                    best_it->used = ++prefix_park_clock;
+                } else {
+                    parked_prefixes.erase(best_it);
+                }
+                park_live_prefix_if_worthy(/*keep_live=*/false);
+                const size_t bytes_restored = restored_parked ? restored_parked->size() : 0;
+                if (restored_parked && !restored_parked->empty()) {
+                    gpu_model->unpark_prefix(*restored_parked);
+                    prefix = std::move(restored_prefix);
+                    prefix_ablate = restored_ablate;
+                    std::fprintf(stderr, "qwen4 prefix: restored %s %zu tokens (%.1f MiB, %zu slots)\n",
+                                 was_anchor ? "anchor" : "parked",
+                                 best_match, double(bytes_restored) / double(size_t(1) << 20), parked_prefixes.size());
+                }
+            } else {
+                const size_t live_toks = std::max(prefix.tokens.size(), prefix.gen_tokens.size());
+                if (live_toks >= kMinParkTokens) {
+                    if (live_match == 0) {
+                        // Save the current long conversation before an unrelated (e.g. short auto-title) prompt wipes it.
+                        park_live_prefix_if_worthy(/*keep_live=*/false);
+                    } else if (live_match + 1024 < live_toks && total < live_toks) {
+                        // Divergent shorter branch sharing a ChunkBoundary: park the longer chat while keeping live GPU state.
+                        park_live_prefix_if_worthy(/*keep_live=*/true);
+                    }
+                }
+            }
         }
         CandidateRows candidates;
         const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") && req.logprobs < 0 &&
@@ -343,33 +779,41 @@ struct Session {
         auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
         using Point = GpuModel::PrefixPoint;
         size_t reused = 0;
+        size_t preserved_boundary = 0;
         Vec logits;
         const size_t shared = cache && (archive || prefix_ablate == req.ablate) ? shared_prefix(plan, images, req.prompt) : 0;
+        const size_t shared_gen = (cache && !archive && prefix_ablate == req.ablate && !prefix.gen_tokens.empty())
+            ? shared_gen_for(prefix, plan, images, req.prompt)
+            : 0;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
-        if (cache && shared == total && prefix.tokens.size() == total) {
+        if (cache && prefix.has_prompt_end && !prefix.logits.empty() && shared == total && prefix.tokens.size() == total) {
             if (archive && resident_prefix != variant) gpu_model->import_prefix(prefix.snapshot);
             reused = gpu_model->restore_prefix(Point::PromptEnd);
+            preserved_boundary = prefix.boundary;
             logits = prefix.logits;
         } else {
-            // A longer last chunk can select a different math kernel, so the model continues
-            // only from a chunk boundary, where the remaining chunks match a cold prefill: the
-            // end of the old prompt when it is one and the new prompt extends it, otherwise
-            // the saved boundary when the prompts agree up to it. KV rows and finished index
-            // pools below either point are still those of the shared tokens.
-            const bool from_end = shared && shared == prefix.tokens.size() && shared % chunk_sz == 0;
-            const bool from_boundary = !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
-            // Reading on overwrites KV rows and both saved states. Forget the old prompt first,
+            // Prefer the deepest valid checkpoint:
+            // 1) GenEnd: full prompt + generated tokens from the previous turn (95%+ hit in multi-turn chat/agent loops).
+            // 2) PromptEnd: exact previous prompt (hit when prior turn's thinking was stripped by template).
+            // 3) ChunkBoundary: aligned fallback when prompt diverged in its final chunk.
+            const bool from_gen = !archive && shared_gen && shared_gen == prefix.gen_tokens.size() && total > shared_gen;
+            const bool from_end = !from_gen && prefix.has_prompt_end && shared && shared == prefix.tokens.size() && total > shared &&
+                                  (!archive || shared % chunk_sz == 0);
+            const bool from_boundary = !from_gen && !from_end && prefix.boundary && shared >= prefix.boundary && total > prefix.boundary;
+            const size_t old_boundary = prefix.boundary;
+            // Reading on overwrites KV rows and saved states. Forget the old prompt first,
             // so a request that fails or is cancelled part-way leaves nothing to restore.
             if (archive && (from_end || from_boundary) && resident_prefix != variant)
                 gpu_model->import_prefix(prefix.snapshot);
             resident_prefix.reset();
             prefix = {};
-            if (from_end) reused = gpu_model->restore_prefix(Point::PromptEnd);
-            else if (from_boundary) reused = gpu_model->restore_prefix(Point::ChunkBoundary);
+            if (from_gen) { reused = gpu_model->restore_prefix(Point::GenEnd); preserved_boundary = old_boundary; }
+            else if (from_end) { reused = gpu_model->restore_prefix(Point::PromptEnd); preserved_boundary = old_boundary; }
+            else if (from_boundary) { reused = gpu_model->restore_prefix(Point::ChunkBoundary); preserved_boundary = old_boundary; }
             else {
-                if (!rid.empty()) gpu_model->forget_prefix();
+                if (gpu_model) gpu_model->forget_prefix();
                 reset_model();
             }
         }
@@ -381,19 +825,49 @@ struct Session {
         PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
         if (gpu_model) {
-            // The last chunk boundary before the end of the prompt.
-            const size_t boundary = (total - 1) / chunk_sz * chunk_sz;
-            const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size());
+            const size_t anchor_end = (cache && !archive && rid.empty() && prefix_park_budget > 0)
+                ? find_system_prompt_end(req.prompt) : 0;
+            const bool imgs_after_anchor = std::all_of(images.begin(), images.end(),
+                [&](const ImageKey& ik) { return size_t(ik.first) >= anchor_end; });
+            bool want_anchor = anchor_end > reused && anchor_end < total && imgs_after_anchor &&
+                               !has_matching_anchor(req.prompt, anchor_end, req.ablate);
+            // The last chunk-aligned boundary (relative to `boundary_base`) before the end of the prompt.
+            // If this continuation adds fewer than `chunk_sz` tokens (e.g. thinking-budget close or a short
+            // user follow-up), preserve the existing ChunkBoundary checkpoint instead of resetting it to 0!
+            const size_t boundary_base = want_anchor ? anchor_end : reused;
+            const bool save_new_boundary = (total > boundary_base + chunk_sz);
+            const size_t boundary = save_new_boundary
+                ? (boundary_base + ((total - 1 - boundary_base) / chunk_sz) * chunk_sz)
+                : (want_anchor ? 0 : preserved_boundary);
+            const size_t df_tail = static_cast<size_t>(gpu_model->dflash_window_size());
+            const size_t step_w = static_cast<size_t>(gpu_model->prefill_window_size(true));
             size_t read = reused;
-            for (size_t off = reused; off < total && !stop; off += step_w) {
-                if (cache && off && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
-                const size_t n = std::min(step_w, total - off);
+            for (size_t off = reused; off < total && !stop; ) {
+                if (cache && save_new_boundary && boundary && off == boundary) gpu_model->save_prefix(Point::ChunkBoundary);
+                size_t n = std::min(step_w, total - off);
+                if (want_anchor && off < anchor_end && off + n > anchor_end) {
+                    n = anchor_end - off;
+                }
                 const bool is_last = (off + n == total);
-                const int ckpt_at = (cache && boundary > off && boundary < off + n)
+                const bool need_anchor_df = want_anchor && off < anchor_end &&
+                    (off + n > (anchor_end > df_tail ? anchor_end - df_tail : 0));
+                const bool skip_df = (df_tail > 0 && off + n <= total - df_tail && !need_anchor_df);
+                const int ckpt_at = (cache && save_new_boundary && boundary > off && boundary < off + n && ((boundary - off) % chunk_sz == 0))
                     ? static_cast<int>(boundary - off) : -1;
+                auto pp_cb = stream ? std::function<void(int)>([&](int done) {
+                    const size_t cur = std::min(total - 1, off + static_cast<size_t>(done));
+                    const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                    write_line("PP", rid, "%zu %zu %.3f %.1f %zu", cur, total, ms,
+                               1000. * (cur > reused ? (cur - reused) : 0) / ms, reused);
+                }) : std::function<void(int)>{};
                 logits = gpu_model->prefill_chunk(req.prompt.data() + off, static_cast<int>(n),
-                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates);
-                read = off + n;
+                                                  is_last && (req.limit > 0 || cache), ckpt_at, prompt_candidates, skip_df, pp_cb);
+                off += n;
+                read = off;
+                if (want_anchor && off == anchor_end && !stop) {
+                    save_system_anchor(req.prompt, anchor_end, req.ablate);
+                    want_anchor = false;
+                }
                 if (stream) {
                     const double ms = std::max(1e-3, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
                     write_line("PP", rid, "%zu %zu %.3f %.1f %zu", read, total, ms, 1000. * (read - reused) / ms, reused);
@@ -401,15 +875,23 @@ struct Session {
                 if (!rid.empty() && !is_last && !stop) co_yield GpuModel::DecodeRow{slot, -1, nullptr, nullptr};
             }
             if (stream && reused == total) write_line("PP", rid, "%zu %zu 0 0 %zu", total, total, reused);
-            if (cache && reused < total && read == total && !stop) {
+            if (stop && !archive) {
+                prefix = {};
+                gpu_model->forget_prefix();
+            } else if (cache && reused < total && read == total && !stop) {
                 const size_t bytes = gpu_model->save_prefix(Point::PromptEnd);
+                gpu_model->invalidate_prefix_point(Point::GenEnd);
+                if (boundary == 0) gpu_model->invalidate_prefix_point(Point::ChunkBoundary);
                 prefix.tokens = req.prompt;
+                prefix.gen_tokens.clear();
+                prefix.gen_positions.clear();
+                prefix.has_prompt_end = true;
                 prefix_ablate = req.ablate;
                 prefix.positions = std::move(positions);
                 prefix.images = std::move(images);
                 prefix.boundary = boundary;
                 prefix.logits = logits;
-                std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu device bytes\n", total, reused,
+                std::fprintf(stderr, "qwen4 prefix: %zu tokens, %zu reused, %zu images, %zu host bytes\n", total, reused,
                              prefix.images.size(), bytes);
             }
             if (cache && archive && !prefix.tokens.empty()) {
@@ -466,8 +948,8 @@ struct Session {
             const char* v = std::getenv("TINTERO_QWEN4_DRAFT_MAX");
             return (v && *v) ? std::clamp(std::atoi(v), adapt_min, cap) : cap;
         }();
-        int adapt_n = std::clamp(3, adapt_min, adapt_max);
-        double adapt_ema = 2.0;
+        int adapt_n = std::clamp(5, adapt_min, adapt_max);
+        double adapt_ema = 3.0;
         int adapt_full_streak = 0;
         const bool cost_draft = []() {
             const char* v = std::getenv("TINTERO_QWEN4_COST_DRAFT");
@@ -486,13 +968,15 @@ struct Session {
             const char* v = std::getenv("TINTERO_QWEN4_DFLASH_SURVIVAL_MIN");
             return (v && *v) ? std::clamp(std::atoi(v), 1, 7) : 2;
         }();
-        // P11: per-depth empirical committed tokens / cycle ms (EWMA) for D in [1..7]
+        // P11: per-depth empirical committed tokens / cycle ms (EWMA) for D in [1..7].
+        // Calibrated to amortized DFlash2 verify cost (fixed dense+draft ~36 ms + ~4 ms/draft token)
+        // so the controller naturally explores K=4..7 instead of getting trapped at K=1..2.
         double cost_commit[8] = {};
         double cost_ms[8] = {};
         int cost_cnt[8] = {};
         for (int d = 1; d <= 7; ++d) {
-            cost_commit[d] = 1.0 + 0.30 * double(std::min(d, 3));
-            cost_ms[d] = 7.0 + 22.0 * double(d + 1);
+            cost_commit[d] = 1.0 + 0.65 * double(d);
+            cost_ms[d] = 36.0 + 4.0 * double(d);
         }
         int cost_rounds = 0;
         int copy_cooldown = 0;
@@ -550,10 +1034,22 @@ struct Session {
             }
             pending_lp = oss.str();
         };
+        auto apply_bans = [&](std::vector<std::pair<float, int>>& cands) {
+            if (req.ban_tokens.empty() || cands.size() <= 1) return;
+            std::vector<std::pair<float, int>> filtered;
+            filtered.reserve(cands.size());
+            for (const auto& item : cands) {
+                if (std::find(req.ban_tokens.begin(), req.ban_tokens.end(), item.second) == req.ban_tokens.end()) {
+                    filtered.push_back(item);
+                }
+            }
+            if (!filtered.empty()) cands = std::move(filtered);
+        };
         auto pick = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
             auto cands = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
+            apply_bans(cands);
             const int chosen = ik2::engine::pick_weighted(cands, req.sampling, rng);
             if (req.logprobs >= 0) {
                 record_lp(row, chosen);
@@ -562,8 +1058,9 @@ struct Session {
         };
         auto pick_row = [&](const Vec& full, int row) {
             if (!compact) return pick(full.data() + size_t(row) * vocab);
-            auto& available = candidates.at(row);
+            auto available = candidates.at(row);
             if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+            apply_bans(available);
             return ik2::engine::pick_weighted(available, req.sampling, rng);
         };
         auto dist_row = [&](const Vec& full, int row) {
@@ -572,10 +1069,12 @@ struct Session {
                 if (!std::all_of(ptr, ptr + vocab, [](float x) { return std::isfinite(x); }))
                     throw std::runtime_error("invalid Qwen4 output logits");
                 auto cands = ik2::engine::logit_candidates(ptr, static_cast<int>(vocab), req.sampling, history);
+                apply_bans(cands);
                 return ik2::engine::sample_dist(cands, req.sampling);
             }
             auto available = candidates.at(row);
             if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+            apply_bans(available);
             return ik2::engine::sample_dist(available, req.sampling);
         };
         auto sample_from_dist = [](const std::vector<std::pair<int, double>>& dist, std::mt19937_64& gen) {
@@ -634,11 +1133,13 @@ struct Session {
                 const size_t read = req.prompt.size() + out.size() - 1;
                 const int ctx_room = static_cast<int>(static_cast<size_t>(context) - read) - 1;
                 const int lim_room = limit - static_cast<int>(out.size()) - 1;
-                const int default_n = adaptive_draft
-                    ? adapt_n
-                    : ((!draft_n_fixed && req.sampling.temp > 0.0)
-                           ? std::min(gpu_model->draft_max_tokens(), 5)
-                           : gpu_model->draft_max_tokens());
+                const int default_n = (survival_tau > 0.0)
+                    ? adapt_max
+                    : (adaptive_draft
+                        ? adapt_n
+                        : ((!draft_n_fixed && req.sampling.temp > 0.0)
+                               ? std::min(gpu_model->draft_max_tokens(), 5)
+                               : gpu_model->draft_max_tokens()));
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
                 if (n_draft <= 0) {
                     const int one[1] = {id};
@@ -664,13 +1165,16 @@ struct Session {
                 bool used_copy = false;
                 DraftBatch batch;
                 if (copy_cooldown > 0) --copy_cooldown;
-                if (copy_draft && copy_cooldown == 0 && req.sampling.temp <= 0.0 && copy_ctx.size() >= 8) {
+                if (copy_draft && copy_cooldown == 0 && copy_ctx.size() >= 8) {
                     const int max_copy = std::min({7, ctx_room, lim_room});
                     if (max_copy >= 3) {
                         const size_t n_ctx = copy_ctx.size();
                         const size_t scan_lo = (n_ctx > 16384) ? (n_ctx - 16384) : 0;
-                        // Require >=5-token suffix match so novel code never false-fires on short boilerplate
-                        for (int mlen = 6; mlen >= 5 && !used_copy; --mlen) {
+                        // Require >=5-token suffix match (or >=6 when sampling at temp > 0) so
+                        // novel prose never false-fires while exact lossless rejection sampling
+                        // accelerates code, JSON, tool calls, and edits at zero draft cost.
+                        const int min_mlen = (req.sampling.temp > 0.0) ? 6 : 5;
+                        for (int mlen = 6; mlen >= min_mlen && !used_copy; --mlen) {
                             if (n_ctx <= static_cast<size_t>(mlen + 2)) continue;
                             const size_t tail_start = n_ctx - static_cast<size_t>(mlen);
                             const int last_tok = copy_ctx[n_ctx - 1];
@@ -813,31 +1317,34 @@ struct Session {
                         const double cyc_ms = std::max(1.0, draft_ms + verify_ms);
                         const double comm = 1.0 + double(acc_this);
                         if (acc_this > cost_max_acc) cost_max_acc = acc_this;
-                        if (cost_cnt[got] == 0) {
-                            cost_commit[got] = comm;
-                            cost_ms[got] = cyc_ms;
-                        } else {
-                            cost_commit[got] = 0.75 * cost_commit[got] + 0.25 * comm;
-                            cost_ms[got] = 0.75 * cost_ms[got] + 0.25 * cyc_ms;
+                        // Skip cold-cache warmup rounds (< 4) from permanently poisoning high-K latency,
+                        // and use faster initial EWMA adaptation (0.50/0.50 for first 3 samples).
+                        if (spec_rounds > 3) {
+                            if (cost_cnt[got] == 0) {
+                                cost_commit[got] = comm;
+                                cost_ms[got] = cyc_ms;
+                            } else {
+                                const double alpha = (cost_cnt[got] < 3) ? 0.50 : 0.25;
+                                cost_commit[got] = (1.0 - alpha) * cost_commit[got] + alpha * comm;
+                                cost_ms[got] = (1.0 - alpha) * cost_ms[got] + alpha * cyc_ms;
+                            }
+                            ++cost_cnt[got];
                         }
-                        ++cost_cnt[got];
                         ++cost_rounds;
-                        const int hi = std::min(adapt_max, std::max(3, std::min(7, cost_max_acc + 2)));
+                        const int hi = (cost_rounds < 8)
+                            ? adapt_max
+                            : std::min(adapt_max, std::max(4, std::min(7, cost_max_acc + 2)));
                         int best_d = std::clamp(adapt_n, adapt_min, hi);
                         double best_tps = -1.0;
                         for (int d = adapt_min; d <= hi; ++d) {
                             const double tps_d = cost_commit[d] / std::max(1.0, cost_ms[d]);
-                            const double bonus = (cost_cnt[d] == 0 && d <= 3) ? 0.008 : 0.0;
+                            const double bonus = (cost_cnt[d] == 0) ? 0.008 : 0.0;
                             if (tps_d + bonus > best_tps) {
                                 best_tps = tps_d + bonus;
                                 best_d = d;
                             }
                         }
-                        // P20c: gated fast-promote + 24-round probe cadence.
-                        // On a 2-round full-accept streak, jump K -> min(adapt_max, got + 2)
-                        // only if next_d is untried (<2 samples) or its measured tok/ms is
-                        // competitive (>= 0.92 * best_tps), preventing repeated jumps into a
-                        // known-slower higher K on noisy mid-accept workloads (SUSTAINED_2K Approx).
+                        // P20c: gated fast-promote + 12-round probe cadence.
                         if (acc_this == got && got < adapt_max) {
                             ++adapt_full_streak;
                         } else {
@@ -847,12 +1354,12 @@ struct Session {
                         const double next_tps = (cost_cnt[next_d] > 0)
                             ? (cost_commit[next_d] / std::max(1.0, cost_ms[next_d]))
                             : 0.0;
-                        const bool next_viable = (cost_cnt[next_d] < 2) || (next_tps >= 0.92 * best_tps);
+                        const bool next_viable = (cost_cnt[next_d] < 2) || (next_tps >= 0.88 * best_tps);
                         if (adapt_full_streak >= 2 && got < adapt_max && next_viable) {
                             adapt_n = next_d;
                             adapt_full_streak = 0;
-                        } else if ((cost_rounds % 24) == 0) {
-                            const int probe = ((cost_rounds / 24) % 2 == 0)
+                        } else if ((cost_rounds % 12) == 0) {
+                            const int probe = ((cost_rounds / 12) % 2 == 0)
                                 ? std::min(hi, best_d + 1)
                                 : std::max(adapt_min, best_d - 1);
                             adapt_n = probe;
@@ -932,6 +1439,29 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
+        // Save post-generation checkpoint in host RAM (0 MiB VRAM) so multi-turn follow-ups
+        // reuse both the prompt AND all generated tokens from this turn.
+        if (cache && !archive && !stop && gpu_model && !out.empty() && !prefix.tokens.empty() &&
+            gpu_model->draft_steps() == 0) {
+            const int gpos = gpu_model->position();
+            if (gpos > static_cast<int>(req.prompt.size())) {
+                const size_t n_gen = static_cast<size_t>(gpos) - req.prompt.size();
+                if (n_gen <= out.size()) {
+                    gpu_model->save_prefix(Point::GenEnd);
+                    prefix.gen_tokens = req.prompt;
+                    prefix.gen_tokens.insert(prefix.gen_tokens.end(), out.begin(), out.begin() + n_gen);
+                    prefix.gen_positions.clear();
+                    if (!prefix.positions.empty()) {
+                        prefix.gen_positions = prefix.positions;
+                        int next_p = prefix.positions.back()[0] + 1;
+                        prefix.gen_positions.reserve(prefix.positions.size() + n_gen);
+                        for (size_t k = 0; k < n_gen; ++k, ++next_p) {
+                            prefix.gen_positions.push_back({next_p, next_p, next_p});
+                        }
+                    }
+                }
+            }
+        }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             std::fprintf(stderr,
                          "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
@@ -992,6 +1522,7 @@ struct Session {
             }
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
+            else if (key == "ban_token") req.ban_tokens.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
             else if (key == "logprobs") req.logprobs = std::clamp(parse_int(value), 0, 20);
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
@@ -1011,6 +1542,22 @@ struct Session {
             lora_control(line);
             return;
         }
+        if (line.starts_with("VRAM_RELEASE")) {
+            size_t target_mib = 1050;
+            std::istringstream iss(line);
+            std::string cmd;
+            if (iss >> cmd >> target_mib) target_mib = std::min<size_t>(target_mib, 4096);
+            const size_t free_b = gpu_model ? gpu_model->release_vram_for_helper(target_mib << 20) : 0;
+            std::printf("VRAM_OK %zu\n", free_b >> 20);
+            std::fflush(stdout);
+            return;
+        }
+        if (line == "VRAM_RECLAIM") {
+            const size_t free_b = gpu_model ? gpu_model->reclaim_vram_after_helper() : 0;
+            std::printf("VRAM_OK %zu\n", free_b >> 20);
+            std::fflush(stdout);
+            return;
+        }
         try {
             auto req = parse(line);
             prepare(req);
@@ -1018,6 +1565,7 @@ struct Session {
             generation.advance();
         } catch (const std::exception& e) {
             prefix = {};
+            if (gpu_model) gpu_model->forget_prefix();
             resident_prefix.reset();
             write_line("ERR", {}, "%s", e.what());
             write_line("DONE", {}, "0 0 0 0 cancel 0 0 0");
@@ -1269,6 +1817,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
         int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args) {
     try {
+        if (!env_flag("TINTERO_QWEN4_CPU_REF")) {
+            configure_cuda_sync_mode();
+        }
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
             throw std::invalid_argument("live LoRA requires a base model without startup --lora");
@@ -1302,6 +1853,53 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
         session.live_lora = live_lora;
         session.lora_cache_budget = lora_cache_budget;
+        if (const char* v = std::getenv("TINTERO_QWEN4_PREFIX_PARK_MIB")) {
+            const int mib = parse_int(v);
+            if (mib < 0 || mib > 16384) throw std::invalid_argument("TINTERO_QWEN4_PREFIX_PARK_MIB must be 0..16384");
+            session.prefix_park_budget = size_t(mib) << 20;
+        }
+        if (const char* adir = std::getenv("TINTERO_QWEN4_ANCHOR_DIR"); adir && adir[0] != '\0' && gpu_model) {
+            session.anchor_disk_dir = adir;
+            if (const char* amax = std::getenv("TINTERO_QWEN4_ANCHOR_DISK_MAX"); amax && amax[0] != '\0') {
+                const int n = parse_int(amax);
+                if (n >= 0 && n <= 64) session.anchor_disk_max = static_cast<size_t>(n);
+            }
+            auto hash_file_ends = [](const std::string& fpath, uint64_t& h) {
+                auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+                std::error_code ec;
+                const auto fsz = std::filesystem::file_size(fpath, ec);
+                if (ec) return;
+                mix(uint64_t(fsz));
+                std::ifstream f(fpath, std::ios::binary);
+                if (!f) return;
+                char buf[65536];
+                const size_t head_n = static_cast<size_t>(std::min<uint64_t>(fsz, sizeof(buf)));
+                if (head_n && f.read(buf, static_cast<std::streamsize>(head_n))) {
+                    for (size_t i = 0; i < head_n; i += 8) {
+                        uint64_t w = 0;
+                        std::memcpy(&w, buf + i, std::min<size_t>(8, head_n - i));
+                        mix(w);
+                    }
+                }
+                if (fsz > sizeof(buf)) {
+                    f.seekg(static_cast<std::streamoff>(fsz - sizeof(buf)), std::ios::beg);
+                    if (f.read(buf, sizeof(buf))) {
+                        for (size_t i = 0; i < sizeof(buf); i += 8) {
+                            uint64_t w = 0;
+                            std::memcpy(&w, buf + i, 8);
+                            mix(w);
+                        }
+                    }
+                }
+            };
+            uint64_t sig = gpu_model->prefix_compat_signature();
+            hash_file_ends(path, sig);
+            if (!draft_path.empty()) hash_file_ends(draft_path, sig);
+            for (const auto& la : lora_args) {
+                for (unsigned char ch : la) { sig ^= ch; sig *= 1099511628211ULL; }
+            }
+            session.anchor_disk_sig = sig;
+        }
         std::fprintf(stderr, "tintero: native Qwen4 CUDA (%s), %lld transformer blocks, ctx=%d\n",
                      use_cpu_ref ? "cpu-ref" : "gpu-resident",
                      static_cast<long long>(weights.integer("qwen4exp.block_count")), context);

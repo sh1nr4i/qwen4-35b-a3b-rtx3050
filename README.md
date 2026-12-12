@@ -41,9 +41,35 @@ Exact (`COLD_CAP=0`, unpruned `k=8`) and Approximate (`COLD_CAP=4`, middle layer
 
 ## Quick Start
 
+### 1. Build Engine & Python Environment
+
+Requires Linux, NVIDIA CUDA Toolkit (`nvcc`), CMake `>= 3.24`, and Python `>= 3.10`.
+
 ```bash
-./scripts/build.sh
-./scripts/download.sh Q4_K_M
-./scripts/launch.sh q4km-dflash2   # Approx default (~28–44 tok/s, auto-prefers PM9A1)
-./scripts/launch.sh q4km-lossless  # Exact 100% unpruned k=8 (15.3–23.6 tok/s 3-trial, 25.8 single-prompt)
+./scripts/build.sh --venv          # builds engines/tintero/build/tintero (auto-detects GPU SM arch & AVX-VNNI) + .venv
 ```
+
+### 2. Download Model & DFlash2 Drafter
+
+Models are stored locally in `./qwen4-data/models` by default (override with `QWEN4_ROOT=/path/to/data` or `scripts/local.sh`):
+
+```bash
+./scripts/download.sh Q4_K_M       # Q4_K_M (30.6 GiB) + DFlash2 Q8_0 (auto-uses hf or aria2c/curl)
+# Optional: ./scripts/download.sh Q4_K_M --mmproj   # also fetch mmproj for Vision
+```
+
+### 3. Launch Server (262K Context, Persistent Prefix Cache, On-Demand Vision)
+
+```bash
+./scripts/launch.sh                # Default: Q4_K_M + DFlash2, 262,144 ctx, auto Vision if mmproj+tintero-vision present
+./scripts/launch.sh --text-only    # Force pure text-only mode (faster boot, 0 vision overhead)
+./scripts/launch.sh q4km-lossless  # Exact 100% unpruned k=8 baseline
+```
+
+- **OpenAI & Anthropic API**: `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`)
+- **Live Text-Only ↔ Vision Switch**: `POST /models/vision/off` or `POST /models/vision/on` (or select `<model>-text` as the model ID in clients)
+- **Daily-Driver Efficiency**:
+  - **Persistent System-Prompt Anchor Cache** (`qwen4-data/prefix-cache`): 94–99.9% cache hit on New Chats, effort switches (`off`/`low`/`high`/`xhigh`), auto-title calls, and even after full server restarts (`~1–3 s` vs `40–45 s`).
+  - **2048 MiB Tiered Prefix Parking + Raw Assistant Turn Replay**: survives 100K+ contexts across interleaved side calls and tool-call / thinking turns (`99.9%` `GenEnd` hit).
+  - **Zero-Wakeup Idle Telemetry + Idle Auto-Unload (`IDLE_UNLOAD_S=600`)**: drops GPU to idle `P8` (~3 W) immediately when idle and frees RAM/VRAM after 10 min of inactivity.
+  - **Single-Window Pinned-Host Prefill (`32K`)**: processes 14K–32K cold prompts in a single weight sweep (`+46%` faster cold prefill) with `0 MiB` extra VRAM.

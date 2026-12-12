@@ -206,7 +206,7 @@ def verify_rust_compile(text):
     code = extract_code_block(text, "rust")
     if not code:
         return False, "no rust code block"
-    rustc = shutil.which("rustc") or "/home/k/.cargo/bin/rustc"
+    rustc = shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc")
     if not os.path.exists(rustc):
         return False, f"rustc not found at {rustc}"
     with tempfile.TemporaryDirectory(prefix="qwen4_rustc_") as td:

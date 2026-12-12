@@ -134,12 +134,16 @@ struct ElasticBuf {
         vmm = true;
     }
 
-    // Zero-copy pinned host RAM mapped into GPU address space (for 128K KV on 6GB VRAM).
-    void alloc_host_mapped(size_t bytes) {
-        if (host_mapped && ptr && bytes <= mapped) return;
+    // Zero-copy pinned host RAM mapped into GPU address space (for 256K KV on 6GB VRAM).
+    // Supports elastic growth/shrink from `init_bytes` up to `max_bytes` so idle/short-context
+    // sessions only lock ~22 MiB instead of 1.44 GiB of pinned RAM.
+    void alloc_host_mapped(size_t init_bytes, size_t max_bytes = 0) {
+        const size_t cap = std::max(init_bytes, max_bytes);
+        if (host_mapped && ptr && init_bytes <= mapped && cap <= reserved) return;
         release();
-        if (bytes == 0) return;
-        cudaError_t err = cudaHostAlloc(&host_ptr, bytes, cudaHostAllocMapped);
+        if (cap == 0) return;
+        const size_t alloc_b = std::max<size_t>(4096, init_bytes);
+        cudaError_t err = cudaHostAlloc(&host_ptr, alloc_b, cudaHostAllocMapped);
         if (err != cudaSuccess) {
             throw std::runtime_error(std::string("Qwen4 cudaHostAllocMapped: ") + cudaGetErrorString(err));
         }
@@ -149,11 +153,39 @@ struct ElasticBuf {
             host_ptr = nullptr;
             throw std::runtime_error(std::string("Qwen4 cudaHostGetDevicePointer: ") + cudaGetErrorString(err));
         }
-        reserved = bytes;
-        mapped = bytes;
-        chunk = bytes;
+        reserved = cap;
+        mapped = alloc_b;
+        chunk = 4096;
         vmm = false;
         host_mapped = true;
+    }
+
+    // Resize a host-mapped buffer to `new_bytes` (clamped to `reserved`), preserving the first
+    // `keep_bytes` bytes. Caller must ensure no GPU work accesses this buffer concurrently
+    // (or pass the active stream to synchronize before swapping).
+    bool resize_host_mapped(size_t new_bytes, size_t keep_bytes, cudaStream_t s = nullptr) {
+        if (!host_mapped) return new_bytes <= mapped;
+        const size_t want = std::max<size_t>(4096, std::min(reserved, new_bytes));
+        if (want == mapped) return true;
+        if (s) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+        }
+        void* new_host = nullptr;
+        void* new_dev = nullptr;
+        if (cudaHostAlloc(&new_host, want, cudaHostAllocMapped) != cudaSuccess) return false;
+        if (cudaHostGetDevicePointer(&new_dev, new_host, 0) != cudaSuccess) {
+            cudaFreeHost(new_host);
+            return false;
+        }
+        const size_t copy_n = std::min({keep_bytes, mapped, want});
+        if (copy_n > 0 && host_ptr) {
+            std::memcpy(new_host, host_ptr, copy_n);
+        }
+        if (host_ptr) cudaFreeHost(host_ptr);
+        host_ptr = new_host;
+        ptr = new_dev;
+        mapped = want;
+        return true;
     }
 
     // Static fallback using regular cudaMalloc.

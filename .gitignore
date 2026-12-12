@@ -9,3 +9,8 @@ engines/llama.cpp/build/
 
 engines/tintero/build/
 **/__pycache__/
+qwen4-data/
+*.egg-info/
+*.gguf
+*.gguf.aria2
+tintero-qwen4-think-tag-fix-ed8f0a9.patch

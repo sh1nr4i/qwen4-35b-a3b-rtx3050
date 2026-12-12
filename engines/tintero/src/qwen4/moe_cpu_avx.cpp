@@ -331,6 +331,255 @@ static inline void dot4_q4k_q8k_mt(
     }
 }
 
+// ---- Q3_K x Q8_K AVX2 / AVX-VNNI microkernels ----
+// Q3_K block = 110 bytes / 256 weights: hmask[32], qs[64], scales[12], d_fp16[2].
+// Weight = d * (sc[hg] - 32) * (u3 - 4), u3 in [0..7] unsigned -> exact dpbusd(u3, y_i8) - 4*bsums[hg]!
+static inline void unpack_scales_q3k(const uint8_t* __restrict__ raw, int8_t* __restrict__ sc) {
+    uint32_t aux[4];
+    std::memcpy(aux, raw, 12);
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    const uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    const __m128i v = _mm_sub_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(aux)), _mm_set1_epi8(32));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(sc), v);
+}
+
+static inline int32_t hsum256_epi32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+static inline __m256i unpack_q3k_u3(__m256i qb, __m256i hm, int sub, int g, __m256i mask03, __m256i mask04) {
+    const __m256i q2 = (sub == 0) ? _mm256_and_si256(qb, mask03)
+                                  : _mm256_and_si256(_mm256_srli_epi16(qb, 2 * sub), mask03);
+    __m256i hb;
+    if (g == 0)      hb = _mm256_and_si256(_mm256_slli_epi16(hm, 2), mask04);
+    else if (g == 1) hb = _mm256_and_si256(_mm256_slli_epi16(hm, 1), mask04);
+    else if (g == 2) hb = _mm256_and_si256(hm, mask04);
+    else             hb = _mm256_and_si256(_mm256_srli_epi16(hm, g - 2), mask04);
+    return _mm256_or_si256(q2, hb);
+}
+
+static inline void dot4_q3k_q8k_m1(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ w3,
+    const BlockQ8K* __restrict__ y,
+    int nb,
+    float* __restrict__ out4)
+{
+    const __m256i mask03 = _mm256_set1_epi8(0x03);
+    const __m256i mask04 = _mm256_set1_epi8(0x04);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    float bsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t* wp[4] = {w0, w1, w2, w3};
+
+    for (int i = 0; i < nb; ++i) {
+        const float dy = y[i].d;
+        const int8_t* qy = y[i].qs;
+        const __m256i bs16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y[i].bsums));
+        __m256i yv[8];
+        for (int g = 0; g < 8; ++g) {
+            yv[g] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qy + g * 32));
+        }
+
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* blk = wp[r] + size_t(i) * 110;
+            if (i + 2 < nb) {
+                _mm_prefetch(reinterpret_cast<const char*>(blk + 220), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(blk + 284), _MM_HINT_T0);
+            }
+            uint16_t dh;
+            std::memcpy(&dh, blk + 108, 2);
+            const float d = fp16_to_f32(dh) * dy;
+            int8_t sc[16];
+            unpack_scales_q3k(blk + 96, sc);
+
+            const __m256i sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc)));
+            const int32_t bias_i = hsum256_epi32(_mm256_madd_epi16(sc16, bs16));
+            bsum[r] += d * float(-4 * bias_i);
+
+            const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk));
+            __m256i isum = zero;
+            for (int n = 0; n < 2; ++n) {
+                const __m256i qb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32 + n * 32));
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int g = n * 4 + sub;
+                    const __m256i u3 = unpack_q3k_u3(qb, hm, sub, g, mask03, mask04);
+                    const __m256i p = dpbusd_q4_q8(zero, u3, yv[g]);
+                    const __m256i scv = _mm256_set_m128i(_mm_set1_epi32(int32_t(sc[2 * g + 1])),
+                                                         _mm_set1_epi32(int32_t(sc[2 * g])));
+                    isum = _mm256_add_epi32(isum, _mm256_mullo_epi32(p, scv));
+                }
+            }
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(isum), acc[r]);
+        }
+    }
+    for (int r = 0; r < 4; ++r) out4[r] = hsum256_ps(acc[r]) + bsum[r];
+}
+
+template <int MT>
+static inline void dot2_q3k_q8k_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const BlockQ8K* const* __restrict__ ys,
+    int nb,
+    float out0[MT],
+    float out1[MT])
+{
+    const __m256i mask03 = _mm256_set1_epi8(0x03);
+    const __m256i mask04 = _mm256_set1_epi8(0x04);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc0[MT], acc1[MT];
+    float bsum0[MT], bsum1[MT];
+    for (int t = 0; t < MT; ++t) {
+        acc0[t] = _mm256_setzero_ps();
+        acc1[t] = _mm256_setzero_ps();
+        bsum0[t] = 0.0f;
+        bsum1[t] = 0.0f;
+    }
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b0 = w0 + size_t(i) * 110;
+        const uint8_t* b1 = w1 + size_t(i) * 110;
+        if (i + 2 < nb) {
+            _mm_prefetch(reinterpret_cast<const char*>(b0 + 220), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(b1 + 220), _MM_HINT_T0);
+        }
+        uint16_t d0h, d1h;
+        std::memcpy(&d0h, b0 + 108, 2);
+        std::memcpy(&d1h, b1 + 108, 2);
+        const float d0_raw = fp16_to_f32(d0h), d1_raw = fp16_to_f32(d1h);
+        int8_t s0[16], s1[16];
+        unpack_scales_q3k(b0 + 96, s0);
+        unpack_scales_q3k(b1 + 96, s1);
+        const __m256i sc0_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s0)));
+        const __m256i sc1_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s1)));
+
+        for (int t = 0; t < MT; ++t) {
+            const float dy = ys[t][i].d;
+            const __m256i bs16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ys[t][i].bsums));
+            const int32_t bi0 = hsum256_epi32(_mm256_madd_epi16(sc0_16, bs16));
+            const int32_t bi1 = hsum256_epi32(_mm256_madd_epi16(sc1_16, bs16));
+            bsum0[t] += (d0_raw * dy) * float(-4 * bi0);
+            bsum1[t] += (d1_raw * dy) * float(-4 * bi1);
+        }
+
+        const __m256i hm0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0));
+        const __m256i hm1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1));
+        __m256i isum0[MT], isum1[MT];
+        for (int t = 0; t < MT; ++t) { isum0[t] = zero; isum1[t] = zero; }
+
+        for (int n = 0; n < 2; ++n) {
+            const __m256i qb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + 32 + n * 32));
+            const __m256i qb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + 32 + n * 32));
+            for (int sub = 0; sub < 4; ++sub) {
+                const int g = n * 4 + sub;
+                const __m256i u0 = unpack_q3k_u3(qb0, hm0, sub, g, mask03, mask04);
+                const __m256i u1 = unpack_q3k_u3(qb1, hm1, sub, g, mask03, mask04);
+                const __m256i scv0 = _mm256_set_m128i(_mm_set1_epi32(int32_t(s0[2 * g + 1])),
+                                                      _mm_set1_epi32(int32_t(s0[2 * g])));
+                const __m256i scv1 = _mm256_set_m128i(_mm_set1_epi32(int32_t(s1[2 * g + 1])),
+                                                      _mm_set1_epi32(int32_t(s1[2 * g])));
+                for (int t = 0; t < MT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ys[t][i].qs + g * 32));
+                    isum0[t] = _mm256_add_epi32(isum0[t], _mm256_mullo_epi32(dpbusd_q4_q8(zero, u0, yv), scv0));
+                    isum1[t] = _mm256_add_epi32(isum1[t], _mm256_mullo_epi32(dpbusd_q4_q8(zero, u1, yv), scv1));
+                }
+            }
+        }
+        for (int t = 0; t < MT; ++t) {
+            const float dy = ys[t][i].d;
+            acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d0_raw * dy), _mm256_cvtepi32_ps(isum0[t]), acc0[t]);
+            acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d1_raw * dy), _mm256_cvtepi32_ps(isum1[t]), acc1[t]);
+        }
+    }
+    for (int t = 0; t < MT; ++t) {
+        out0[t] = hsum256_ps(acc0[t]) + bsum0[t];
+        out1[t] = hsum256_ps(acc1[t]) + bsum1[t];
+    }
+}
+
+template <int MT>
+static inline void dot4_q3k_q8k_mt(
+    const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2,
+    const uint8_t* __restrict__ w3,
+    const BlockQ8K* const* __restrict__ ys,
+    int nb,
+    float out[4][MT])
+{
+    const __m256i mask03 = _mm256_set1_epi8(0x03);
+    const __m256i mask04 = _mm256_set1_epi8(0x04);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc[4][MT];
+    float bsum[4][MT];
+    for (int r = 0; r < 4; ++r) {
+        for (int t = 0; t < MT; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+            bsum[r][t] = 0.0f;
+        }
+    }
+    const uint8_t* ws[4] = {w0, w1, w2, w3};
+    for (int i = 0; i < nb; ++i) {
+        float dy[MT];
+        __m256i bs16[MT];
+        for (int t = 0; t < MT; ++t) {
+            dy[t] = ys[t][i].d;
+            bs16[t] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ys[t][i].bsums));
+        }
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* blk = ws[r] + size_t(i) * 110;
+            if (i + 2 < nb) _mm_prefetch(reinterpret_cast<const char*>(blk + 220), _MM_HINT_T0);
+            uint16_t dh;
+            std::memcpy(&dh, blk + 108, 2);
+            const float d_raw = fp16_to_f32(dh);
+            int8_t sc[16];
+            unpack_scales_q3k(blk + 96, sc);
+            const __m256i sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sc)));
+            for (int t = 0; t < MT; ++t) {
+                const int32_t bi = hsum256_epi32(_mm256_madd_epi16(sc16, bs16[t]));
+                bsum[r][t] += (d_raw * dy[t]) * float(-4 * bi);
+            }
+            const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk));
+            __m256i isum[MT];
+            for (int t = 0; t < MT; ++t) isum[t] = zero;
+            for (int n = 0; n < 2; ++n) {
+                const __m256i qb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32 + n * 32));
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int g = n * 4 + sub;
+                    const __m256i u3 = unpack_q3k_u3(qb, hm, sub, g, mask03, mask04);
+                    const __m256i scv = _mm256_set_m128i(_mm_set1_epi32(int32_t(sc[2 * g + 1])),
+                                                         _mm_set1_epi32(int32_t(sc[2 * g])));
+                    for (int t = 0; t < MT; ++t) {
+                        const __m256i yv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ys[t][i].qs + g * 32));
+                        isum[t] = _mm256_add_epi32(isum[t], _mm256_mullo_epi32(dpbusd_q4_q8(zero, u3, yv), scv));
+                    }
+                }
+            }
+            for (int t = 0; t < MT; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(d_raw * dy[t]), _mm256_cvtepi32_ps(isum[t]), acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int t = 0; t < MT; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]) + bsum[r][t];
+        }
+    }
+}
+
 static inline float silu_f(float x) {
     return x / (1.0f + std::exp(-x));
 }
@@ -392,6 +641,7 @@ struct ColdMoeWorkerPool {
     size_t out_stride = 0;
     float* out_host = nullptr;
     bool accumulate = false;
+    bool is_q3k = false;
     bool active_async = false;
     bool tid0_ran = false;
 
@@ -405,20 +655,28 @@ struct ColdMoeWorkerPool {
     void ensure_started(int req_threads) {
         if (n_threads > 0) return;
         n_threads = std::clamp(req_threads, 1, kMaxThreads);
-        // Physical cores on i5-12450HX (4P + 4E): 0,2,4,6 (P), 8,9,10,11 (E), then SMT 1,3,5,7
+        // Physical cores on i5-12450HX (4P + 4E): 0,2,4,6 (P), 8,9,10,11 (E), then SMT 1,3,5,7.
+        // Spawn all n_threads dedicated workers (including P-core 0!) so dispatch_async engages
+        // 100% of physical P+E cores immediately while the main thread submits CUDA/PCIe work.
         static constexpr int kCoreOrder[12] = {0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7};
         const int hw = std::max(1, int(std::thread::hardware_concurrency()));
-        workers.reserve(n_threads - 1);
-        for (int tid = 1; tid < n_threads; ++tid) {
+        workers.reserve(n_threads);
+        static const int spin_iters = []() {
+            if (const char* env = std::getenv("TINTERO_QWEN4_CPU_SPIN"); env && *env) {
+                return std::clamp(std::atoi(env), 0, 16000);
+            }
+            return 4000; // ~150us spin: keeps workers hot across 14K+ context GPU layers without futex wake stalls
+        }();
+        for (int tid = 0; tid < n_threads; ++tid) {
             int cpu = kCoreOrder[tid % 12] % hw;
             workers.emplace_back([this, tid, cpu]() {
                 pin_to_core(cpu);
                 uint64_t seen = 0;
                 while (true) {
-                    // Brief spin (~150us) to catch back-to-back layers with <1us latency
+                    // Brief spin to catch back-to-back layers with low wake latency
                     uint64_t g = job_gen.load(std::memory_order_acquire);
                     if (g == seen) {
-                        for (int spin = 0; spin < 4000; ++spin) {
+                        for (int spin = 0; spin < spin_iters; ++spin) {
                             _mm_pause();
                             g = job_gen.load(std::memory_order_acquire);
                             if (g != seen || shutdown_flag.load(std::memory_order_relaxed)) break;
@@ -455,7 +713,8 @@ struct ColdMoeWorkerPool {
         }
     }
 
-    void process_gu_tile(int u, int r0, int r_end) const {
+    template <bool Q3K>
+    void process_gu_tile_impl(int u, int r0, int r_end) const {
         const UniqueExp& E = uniq[u];
         const uint8_t* gate_ptr = E.ptr;
         const uint8_t* up_ptr   = E.ptr + gate_bytes;
@@ -468,18 +727,33 @@ struct ColdMoeWorkerPool {
             int r = r0;
             for (; r + 3 < r_end; r += 4) {
                 float gv[4], uv[4];
-                dot4_q4k_q8k_m1(
-                    gate_ptr + size_t(r)     * gate_row_bytes,
-                    gate_ptr + size_t(r + 1) * gate_row_bytes,
-                    gate_ptr + size_t(r + 2) * gate_row_bytes,
-                    gate_ptr + size_t(r + 3) * gate_row_bytes,
-                    qx_m, nb_w, gv);
-                dot4_q4k_q8k_m1(
-                    up_ptr + size_t(r)     * gate_row_bytes,
-                    up_ptr + size_t(r + 1) * gate_row_bytes,
-                    up_ptr + size_t(r + 2) * gate_row_bytes,
-                    up_ptr + size_t(r + 3) * gate_row_bytes,
-                    qx_m, nb_w, uv);
+                if constexpr (Q3K) {
+                    dot4_q3k_q8k_m1(
+                        gate_ptr + size_t(r)     * gate_row_bytes,
+                        gate_ptr + size_t(r + 1) * gate_row_bytes,
+                        gate_ptr + size_t(r + 2) * gate_row_bytes,
+                        gate_ptr + size_t(r + 3) * gate_row_bytes,
+                        qx_m, nb_w, gv);
+                    dot4_q3k_q8k_m1(
+                        up_ptr + size_t(r)     * gate_row_bytes,
+                        up_ptr + size_t(r + 1) * gate_row_bytes,
+                        up_ptr + size_t(r + 2) * gate_row_bytes,
+                        up_ptr + size_t(r + 3) * gate_row_bytes,
+                        qx_m, nb_w, uv);
+                } else {
+                    dot4_q4k_q8k_m1(
+                        gate_ptr + size_t(r)     * gate_row_bytes,
+                        gate_ptr + size_t(r + 1) * gate_row_bytes,
+                        gate_ptr + size_t(r + 2) * gate_row_bytes,
+                        gate_ptr + size_t(r + 3) * gate_row_bytes,
+                        qx_m, nb_w, gv);
+                    dot4_q4k_q8k_m1(
+                        up_ptr + size_t(r)     * gate_row_bytes,
+                        up_ptr + size_t(r + 1) * gate_row_bytes,
+                        up_ptr + size_t(r + 2) * gate_row_bytes,
+                        up_ptr + size_t(r + 3) * gate_row_bytes,
+                        qx_m, nb_w, uv);
+                }
                 mid_dst[r]     = silu_f(gv[0]) * uv[0];
                 mid_dst[r + 1] = silu_f(gv[1]) * uv[1];
                 mid_dst[r + 2] = silu_f(gv[2]) * uv[2];
@@ -488,12 +762,17 @@ struct ColdMoeWorkerPool {
             for (; r < r_end; ++r) {
                 const BlockQ8K* ys[1] = {qx_m};
                 float g0[1], g1[1], u0[1], u1[1];
-                dot2_q4k_q8k_mt<1>(gate_ptr + size_t(r) * gate_row_bytes, gate_ptr + size_t(r) * gate_row_bytes, ys, nb_w, g0, g1);
-                dot2_q4k_q8k_mt<1>(up_ptr + size_t(r) * gate_row_bytes, up_ptr + size_t(r) * gate_row_bytes, ys, nb_w, u0, u1);
+                if constexpr (Q3K) {
+                    dot2_q3k_q8k_mt<1>(gate_ptr + size_t(r) * gate_row_bytes, gate_ptr + size_t(r) * gate_row_bytes, ys, nb_w, g0, g1);
+                    dot2_q3k_q8k_mt<1>(up_ptr + size_t(r) * gate_row_bytes, up_ptr + size_t(r) * gate_row_bytes, ys, nb_w, u0, u1);
+                } else {
+                    dot2_q4k_q8k_mt<1>(gate_ptr + size_t(r) * gate_row_bytes, gate_ptr + size_t(r) * gate_row_bytes, ys, nb_w, g0, g1);
+                    dot2_q4k_q8k_mt<1>(up_ptr + size_t(r) * gate_row_bytes, up_ptr + size_t(r) * gate_row_bytes, ys, nb_w, u0, u1);
+                }
                 mid_dst[r] = silu_f(g0[0]) * u0[0];
             }
         } else {
-            // Process tokens in chunks of up to 4 (amortizes Q4_K DDR5 reads by 2x..4x!)
+            // Process tokens in chunks of up to 4 (amortizes DDR5 reads by 2x..4x!)
             for (int t0 = 0; t0 < nt; t0 += 4) {
                 const int mt = std::min(4, nt - t0);
                 const BlockQ8K* ys[4];
@@ -511,8 +790,13 @@ struct ColdMoeWorkerPool {
                         const uint8_t* u0p = up_ptr   + size_t(r) * gate_row_bytes;
                         const uint8_t* u1p = up_ptr   + size_t(std::min(r + 1, r_end - 1)) * gate_row_bytes;
                         float g0[MT], g1[MT], u0[MT], u1[MT];
-                        dot2_q4k_q8k_mt<MT>(g0p, g1p, ys, nb_w, g0, g1);
-                        dot2_q4k_q8k_mt<MT>(u0p, u1p, ys, nb_w, u0, u1);
+                        if constexpr (Q3K) {
+                            dot2_q3k_q8k_mt<MT>(g0p, g1p, ys, nb_w, g0, g1);
+                            dot2_q3k_q8k_mt<MT>(u0p, u1p, ys, nb_w, u0, u1);
+                        } else {
+                            dot2_q4k_q8k_mt<MT>(g0p, g1p, ys, nb_w, g0, g1);
+                            dot2_q4k_q8k_mt<MT>(u0p, u1p, ys, nb_w, u0, u1);
+                        }
                         for (int k = 0; k < MT; ++k) {
                             mid_ptrs[k][r] = silu_f(g0[k]) * u0[k];
                             if (r + 1 < r_end) mid_ptrs[k][r + 1] = silu_f(g1[k]) * u1[k];
@@ -525,18 +809,33 @@ struct ColdMoeWorkerPool {
                     int r = r0;
                     for (; r + 3 < r_end; r += 4) {
                         float gv[4][2], uv[4][2];
-                        dot4_q4k_q8k_mt<2>(
-                            gate_ptr + size_t(r)     * gate_row_bytes,
-                            gate_ptr + size_t(r + 1) * gate_row_bytes,
-                            gate_ptr + size_t(r + 2) * gate_row_bytes,
-                            gate_ptr + size_t(r + 3) * gate_row_bytes,
-                            ys, nb_w, gv);
-                        dot4_q4k_q8k_mt<2>(
-                            up_ptr + size_t(r)     * gate_row_bytes,
-                            up_ptr + size_t(r + 1) * gate_row_bytes,
-                            up_ptr + size_t(r + 2) * gate_row_bytes,
-                            up_ptr + size_t(r + 3) * gate_row_bytes,
-                            ys, nb_w, uv);
+                        if constexpr (Q3K) {
+                            dot4_q3k_q8k_mt<2>(
+                                gate_ptr + size_t(r)     * gate_row_bytes,
+                                gate_ptr + size_t(r + 1) * gate_row_bytes,
+                                gate_ptr + size_t(r + 2) * gate_row_bytes,
+                                gate_ptr + size_t(r + 3) * gate_row_bytes,
+                                ys, nb_w, gv);
+                            dot4_q3k_q8k_mt<2>(
+                                up_ptr + size_t(r)     * gate_row_bytes,
+                                up_ptr + size_t(r + 1) * gate_row_bytes,
+                                up_ptr + size_t(r + 2) * gate_row_bytes,
+                                up_ptr + size_t(r + 3) * gate_row_bytes,
+                                ys, nb_w, uv);
+                        } else {
+                            dot4_q4k_q8k_mt<2>(
+                                gate_ptr + size_t(r)     * gate_row_bytes,
+                                gate_ptr + size_t(r + 1) * gate_row_bytes,
+                                gate_ptr + size_t(r + 2) * gate_row_bytes,
+                                gate_ptr + size_t(r + 3) * gate_row_bytes,
+                                ys, nb_w, gv);
+                            dot4_q4k_q8k_mt<2>(
+                                up_ptr + size_t(r)     * gate_row_bytes,
+                                up_ptr + size_t(r + 1) * gate_row_bytes,
+                                up_ptr + size_t(r + 2) * gate_row_bytes,
+                                up_ptr + size_t(r + 3) * gate_row_bytes,
+                                ys, nb_w, uv);
+                        }
                         for (int k = 0; k < 2; ++k) {
                             mid_ptrs[k][r]     = silu_f(gv[0][k]) * uv[0][k];
                             mid_ptrs[k][r + 1] = silu_f(gv[1][k]) * uv[1][k];
@@ -550,8 +849,13 @@ struct ColdMoeWorkerPool {
                         const uint8_t* u0p = up_ptr   + size_t(r) * gate_row_bytes;
                         const uint8_t* u1p = up_ptr   + size_t(std::min(r + 1, r_end - 1)) * gate_row_bytes;
                         float g0[2], g1[2], u0[2], u1[2];
-                        dot2_q4k_q8k_mt<2>(g0p, g1p, ys, nb_w, g0, g1);
-                        dot2_q4k_q8k_mt<2>(u0p, u1p, ys, nb_w, u0, u1);
+                        if constexpr (Q3K) {
+                            dot2_q3k_q8k_mt<2>(g0p, g1p, ys, nb_w, g0, g1);
+                            dot2_q3k_q8k_mt<2>(u0p, u1p, ys, nb_w, u0, u1);
+                        } else {
+                            dot2_q4k_q8k_mt<2>(g0p, g1p, ys, nb_w, g0, g1);
+                            dot2_q4k_q8k_mt<2>(u0p, u1p, ys, nb_w, u0, u1);
+                        }
                         for (int k = 0; k < 2; ++k) {
                             mid_ptrs[k][r] = silu_f(g0[k]) * u0[k];
                             if (r + 1 < r_end) mid_ptrs[k][r + 1] = silu_f(g1[k]) * u1[k];
@@ -566,7 +870,13 @@ struct ColdMoeWorkerPool {
         }
     }
 
-    void process_dn_tile(int u, int r0, int r_end, float* __restrict__ my_out) const {
+    void process_gu_tile(int u, int r0, int r_end) const {
+        if (is_q3k) process_gu_tile_impl<true>(u, r0, r_end);
+        else process_gu_tile_impl<false>(u, r0, r_end);
+    }
+
+    template <bool Q3K>
+    void process_dn_tile_impl(int u, int r0, int r_end, float* __restrict__ my_out) const {
         const UniqueExp& E = uniq[u];
         const uint8_t* down_ptr = E.ptr + 2 * gate_bytes;
         const int nt = E.n_tok;
@@ -579,12 +889,21 @@ struct ColdMoeWorkerPool {
             int r = r0;
             for (; r + 3 < r_end; r += 4) {
                 float dv[4];
-                dot4_q4k_q8k_m1(
-                    down_ptr + size_t(r)     * down_row_bytes,
-                    down_ptr + size_t(r + 1) * down_row_bytes,
-                    down_ptr + size_t(r + 2) * down_row_bytes,
-                    down_ptr + size_t(r + 3) * down_row_bytes,
-                    qm, nb_ff, dv);
+                if constexpr (Q3K) {
+                    dot4_q3k_q8k_m1(
+                        down_ptr + size_t(r)     * down_row_bytes,
+                        down_ptr + size_t(r + 1) * down_row_bytes,
+                        down_ptr + size_t(r + 2) * down_row_bytes,
+                        down_ptr + size_t(r + 3) * down_row_bytes,
+                        qm, nb_ff, dv);
+                } else {
+                    dot4_q4k_q8k_m1(
+                        down_ptr + size_t(r)     * down_row_bytes,
+                        down_ptr + size_t(r + 1) * down_row_bytes,
+                        down_ptr + size_t(r + 2) * down_row_bytes,
+                        down_ptr + size_t(r + 3) * down_row_bytes,
+                        qm, nb_ff, dv);
+                }
                 dst[r]     += w * dv[0];
                 dst[r + 1] += w * dv[1];
                 dst[r + 2] += w * dv[2];
@@ -593,7 +912,11 @@ struct ColdMoeWorkerPool {
             for (; r < r_end; ++r) {
                 const BlockQ8K* ys[1] = {qm};
                 float d0[1], d1[1];
-                dot2_q4k_q8k_mt<1>(down_ptr + size_t(r) * down_row_bytes, down_ptr + size_t(r) * down_row_bytes, ys, nb_ff, d0, d1);
+                if constexpr (Q3K) {
+                    dot2_q3k_q8k_mt<1>(down_ptr + size_t(r) * down_row_bytes, down_ptr + size_t(r) * down_row_bytes, ys, nb_ff, d0, d1);
+                } else {
+                    dot2_q4k_q8k_mt<1>(down_ptr + size_t(r) * down_row_bytes, down_ptr + size_t(r) * down_row_bytes, ys, nb_ff, d0, d1);
+                }
                 dst[r] += w * d0[0];
             }
         } else {
@@ -614,7 +937,11 @@ struct ColdMoeWorkerPool {
                         const uint8_t* d0p = down_ptr + size_t(r) * down_row_bytes;
                         const uint8_t* d1p = down_ptr + size_t(std::min(r + 1, r_end - 1)) * down_row_bytes;
                         float d0[MT], d1[MT];
-                        dot2_q4k_q8k_mt<MT>(d0p, d1p, ys, nb_ff, d0, d1);
+                        if constexpr (Q3K) {
+                            dot2_q3k_q8k_mt<MT>(d0p, d1p, ys, nb_ff, d0, d1);
+                        } else {
+                            dot2_q4k_q8k_mt<MT>(d0p, d1p, ys, nb_ff, d0, d1);
+                        }
                         for (int k = 0; k < MT; ++k) {
                             dst_ptrs[k][r] += ws[k] * d0[k];
                             if (r + 1 < r_end) dst_ptrs[k][r + 1] += ws[k] * d1[k];
@@ -627,12 +954,21 @@ struct ColdMoeWorkerPool {
                     int r = r0;
                     for (; r + 3 < r_end; r += 4) {
                         float dv[4][2];
-                        dot4_q4k_q8k_mt<2>(
-                            down_ptr + size_t(r)     * down_row_bytes,
-                            down_ptr + size_t(r + 1) * down_row_bytes,
-                            down_ptr + size_t(r + 2) * down_row_bytes,
-                            down_ptr + size_t(r + 3) * down_row_bytes,
-                            ys, nb_ff, dv);
+                        if constexpr (Q3K) {
+                            dot4_q3k_q8k_mt<2>(
+                                down_ptr + size_t(r)     * down_row_bytes,
+                                down_ptr + size_t(r + 1) * down_row_bytes,
+                                down_ptr + size_t(r + 2) * down_row_bytes,
+                                down_ptr + size_t(r + 3) * down_row_bytes,
+                                ys, nb_ff, dv);
+                        } else {
+                            dot4_q4k_q8k_mt<2>(
+                                down_ptr + size_t(r)     * down_row_bytes,
+                                down_ptr + size_t(r + 1) * down_row_bytes,
+                                down_ptr + size_t(r + 2) * down_row_bytes,
+                                down_ptr + size_t(r + 3) * down_row_bytes,
+                                ys, nb_ff, dv);
+                        }
                         for (int k = 0; k < 2; ++k) {
                             dst_ptrs[k][r]     += ws[k] * dv[0][k];
                             dst_ptrs[k][r + 1] += ws[k] * dv[1][k];
@@ -644,7 +980,11 @@ struct ColdMoeWorkerPool {
                         const uint8_t* d0p = down_ptr + size_t(r) * down_row_bytes;
                         const uint8_t* d1p = down_ptr + size_t(std::min(r + 1, r_end - 1)) * down_row_bytes;
                         float d0[2], d1[2];
-                        dot2_q4k_q8k_mt<2>(d0p, d1p, ys, nb_ff, d0, d1);
+                        if constexpr (Q3K) {
+                            dot2_q3k_q8k_mt<2>(d0p, d1p, ys, nb_ff, d0, d1);
+                        } else {
+                            dot2_q4k_q8k_mt<2>(d0p, d1p, ys, nb_ff, d0, d1);
+                        }
                         for (int k = 0; k < 2; ++k) {
                             dst_ptrs[k][r] += ws[k] * d0[k];
                             if (r + 1 < r_end) dst_ptrs[k][r + 1] += ws[k] * d1[k];
@@ -657,6 +997,11 @@ struct ColdMoeWorkerPool {
                 }
             }
         }
+    }
+
+    void process_dn_tile(int u, int r0, int r_end, float* __restrict__ my_out) const {
+        if (is_q3k) process_dn_tile_impl<true>(u, r0, r_end, my_out);
+        else process_dn_tile_impl<false>(u, r0, r_end, my_out);
     }
 
     void run_worker(int tid) {
@@ -727,11 +1072,6 @@ struct ColdMoeWorkerPool {
             dn_ready_exp[u].store(-1, std::memory_order_relaxed);
         }
         active_async = true;
-        if (n_threads <= 1) {
-            tid0_ran = true;
-            run_worker(0);
-            return;
-        }
         tid0_ran = false;
         job_gen.fetch_add(1, std::memory_order_seq_cst);
         if (sleeping_cnt.load(std::memory_order_seq_cst) > 0) {
@@ -742,19 +1082,14 @@ struct ColdMoeWorkerPool {
 
     void wait() {
         if (!active_async) return;
-        const int need = n_threads - 1;
-        if (!tid0_ran && next_dn.load(std::memory_order_relaxed) < n_uniq * kDnTilesPerExp) {
-            tid0_ran = true;
-            run_worker(0);
-        }
+        const int need = n_threads;
         while (done_cnt.load(std::memory_order_acquire) < need) {
             _mm_pause();
         }
         if (!accumulate) {
             std::memset(out_host, 0, out_stride * sizeof(float));
         }
-        const int tid_begin = tid0_ran ? 0 : 1;
-        for (int tid = tid_begin; tid < n_threads; ++tid) {
+        for (int tid = 0; tid < n_threads; ++tid) {
             if (!touched[tid].v) continue;
             const float* src = thread_out + size_t(tid) * out_stride;
             size_t i = 0;
@@ -770,10 +1105,6 @@ struct ColdMoeWorkerPool {
 
     void dispatch(int req_threads) {
         dispatch_async(req_threads);
-        if (!tid0_ran) {
-            tid0_ran = true;
-            run_worker(0);
-        }
         wait();
     }
 };
@@ -792,6 +1123,7 @@ static bool prepare_pool_job(
     const uint8_t* const* expert_ptrs,
     float* out_host,
     bool accumulate,
+    bool is_q3k,
     int& req_threads_out)
 {
     if (pool.active_async) pool.wait();
@@ -837,8 +1169,9 @@ static bool prepare_pool_job(
 
     const int nb_w = width >> 8;
     const int nb_ff = ff_dim >> 8;
-    const size_t gate_row_bytes = size_t(nb_w) * 144;
-    const size_t down_row_bytes = size_t(nb_ff) * 144;
+    const size_t blk_bytes = is_q3k ? 110 : 144;
+    const size_t gate_row_bytes = size_t(nb_w) * blk_bytes;
+    const size_t down_row_bytes = size_t(nb_ff) * blk_bytes;
     const size_t gate_bytes = size_t(ff_dim) * gate_row_bytes;
 
     if (pool.qx_buf.size() < size_t(M) * nb_w) pool.qx_buf.resize(size_t(M) * nb_w);
@@ -881,6 +1214,7 @@ static bool prepare_pool_job(
     pool.out_stride = out_stride;
     pool.out_host = out_host;
     pool.accumulate = accumulate;
+    pool.is_q3k = is_q3k;
     return true;
 }
 
@@ -899,7 +1233,7 @@ bool cpu_moe_q4k_forward_async(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, req_threads)) {
+                          out_host, accumulate, false, req_threads)) {
         return false;
     }
     pool.dispatch_async(req_threads);
@@ -923,7 +1257,46 @@ void cpu_moe_q4k_forward(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, req_threads)) {
+                          out_host, accumulate, false, req_threads)) {
+        return;
+    }
+    pool.dispatch(req_threads);
+}
+
+bool cpu_moe_q3k_forward_async(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, true, req_threads)) {
+        return false;
+    }
+    pool.dispatch_async(req_threads);
+    return true;
+}
+
+void cpu_moe_q3k_forward(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, true, req_threads)) {
         return;
     }
     pool.dispatch(req_threads);

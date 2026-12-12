@@ -13,8 +13,9 @@ import random
 import sys
 import time
 
-sys.path.insert(0, "/home/k/Projects/Qwen4/engines/tintero")
-sys.path.insert(0, "/home/k/Projects/Qwen4/scripts")
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT / "engines" / "tintero"))
+sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
 from serve.strata_tokenizer import Tokenizer
 from bench_workloads import chat_req, find_tintero_pid, read_telemetry
@@ -118,7 +119,7 @@ def build_exact_prompt(tok: Tokenizer, target_tokens: int, needles: list[tuple[f
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
-    ap.add_argument("--model", default="/nixcord/data/qwen4/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")
+    ap.add_argument("--model", default=str(_REPO_ROOT / "qwen4-data" / "models" / "Cyber-Q4_K_M" / "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"))
     ap.add_argument("--prompt-tokens", type=int, default=114688)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--out", default="benchmarks/cyber_q4km_128k_exact.json")

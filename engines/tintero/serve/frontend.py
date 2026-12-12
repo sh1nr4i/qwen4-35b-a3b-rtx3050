@@ -58,9 +58,11 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.qwen4 = tokenizer_pre == "qwen4"
         self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        self.qwen4 = (tokenizer_pre == "qwen4" or
+                      ("'Reasoning effort is set to ' + effort" in self.source and
+                       "'xhigh', 'high', 'low', 'off'" in self.source))
         # CYBER-FROST-3.8-PS (a Qwen3.8 template that sets enable_thinking = true itself): it opens <think> whatever it
         # is told.  Thinking off (a client's, or a forced tool call's) closes the block the way its Qwen base's template
         # writes thinking off - <think>\n\n</think>\n\n - so the prompt and the server's parser agree
@@ -76,6 +78,7 @@ class ChatTemplate:
         # (none .. max, its effort_map) or a number; tool call arguments must be objects
         self.inkling = "<|content_invoke_tool_json|>" in self.source and "effort_map" in self.source
         self.keeps_thinking = self.inkling or (
+            self.qwen4 and "preserve_thinking | default(true)" in self.source) or (
             self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source)
 
 
@@ -104,18 +107,55 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = level
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
-        if kwargs.get("reasoning_effort") in QWEN_EFFORT:
-            levels = {"low": "low", "high": "high", "max": "xhigh"} if self.qwen4 else QWEN_EFFORT
-            kwargs["reasoning_effort"] = levels[kwargs["reasoning_effort"]]
-        if add_generation_prompt:
-            # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
-            # that same default to templates which use enable_thinking; templates which ignore it
-            # remain unchanged.
-            kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
+        if self.qwen4:
+            if name in QWEN4_UNSUPPORTED_EFFORTS:
+                raise ValueError(
+                    f"unsupported reasoning_effort {name!r} for Qwen4: "
+                    "supported efforts are xhigh, high, low and off (or none, auto)"
+                )
+            req_effort = kwargs.get("reasoning_effort")
+            if isinstance(req_effort, str) and req_effort.strip().lower() in QWEN4_UNSUPPORTED_EFFORTS:
+                raise ValueError(
+                    f"unsupported reasoning_effort {req_effort!r} for Qwen4: "
+                    "supported efforts are xhigh, high, low and off (or none, auto)"
+                )
+            if req_effort in QWEN4_EFFORT_MAP:
+                kwargs["reasoning_effort"] = QWEN4_EFFORT_MAP[req_effort]
+            et = kwargs.get("enable_thinking")
+            eff = kwargs.get("reasoning_effort")
+            if et is not None and not isinstance(et, bool):
+                raise ValueError(f"enable_thinking must be a boolean, got {et!r}")
+            if eff is not None and eff not in QWEN4_EFFORTS:
+                raise ValueError(
+                    f"unsupported reasoning_effort {eff!r} for Qwen4: "
+                    "supported efforts are xhigh, high, low and off (or none, auto)"
+                )
+            if et is True and eff == "off":
+                raise ValueError("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.")
+            if et is False and eff is not None and eff != "off":
+                raise ValueError(
+                    f"Conflicting thinking settings: enable_thinking=false with reasoning_effort={eff}."
+                )
+            pt = kwargs.get("preserve_thinking")
+            if pt is not None and not isinstance(pt, bool):
+                raise ValueError(f"preserve_thinking must be a boolean, got {pt!r}")
+            if add_generation_prompt and et is None:
+                kwargs["enable_thinking"] = False if eff == "off" else True
+        else:
+            if kwargs.get("reasoning_effort") in QWEN_EFFORT:
+                kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
+            if add_generation_prompt:
+                # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
+                # that same default to templates which use enable_thinking; templates which ignore it
+                # remain unchanged.
+                kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
         if self.qwen and tools:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools]
-        out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                   **kwargs)
+        try:
+            out = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                       **kwargs)
+        except jinja2.exceptions.TemplateError as e:
+            raise ValueError(str(e)) from e
         if self.forced_thinking and add_generation_prompt and kwargs.get("enable_thinking") is False and \
                 out.endswith("<think>\n"):
             out += "\n</think>\n\n"
@@ -139,6 +179,9 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
+QWEN4_EFFORTS = ("xhigh", "high", "low", "off")
+QWEN4_EFFORT_MAP = {"low": "low", "high": "high", "max": "xhigh", "xhigh": "xhigh", "off": "off", "none": "off"}
+QWEN4_UNSUPPORTED_EFFORTS = ("medium", "minimal")
 EFFORT_NAMES = ("low", "medium", "high", "xhigh", "max")
 EFFORT_WORDS = "none, auto, low, medium, high, xhigh or max"
 
@@ -175,9 +218,33 @@ def effort_kwargs(value) -> dict:
         raise ValueError(f"unknown reasoning effort {value!r}: use {EFFORT_WORDS}")
     level = EFFORT[key]
     if level is None:
-        return {"enable_thinking": False}
+        return {"enable_thinking": False, "effort_name": key} if key in QWEN4_UNSUPPORTED_EFFORTS else {"enable_thinking": False}
     name = effort_name(value)
     return {"reasoning_effort": level} if name == level else {"reasoning_effort": level, "effort_name": name}
+
+
+def qwen4_effort_value(value) -> str:
+    """Validate and resolve a reasoning_effort value into Qwen4's own spelling (xhigh / high / low / off / auto)."""
+    if value is None or value == "":
+        return AUTO
+    if value is False or value == 0:
+        return "off"
+    key = str(value).strip().lower()
+    if key in QWEN4_UNSUPPORTED_EFFORTS:
+        raise ValueError(
+            f"unsupported reasoning_effort {value!r} for Qwen4: "
+            "supported efforts are xhigh, high, low and off (or none, auto)"
+        )
+    if key not in EFFORT:
+        raise ValueError(
+            f"unknown reasoning effort {value!r}: use xhigh, high, low, off, none or auto"
+        )
+    level = EFFORT[key]
+    if level is None:
+        return "off"
+    if level == AUTO:
+        return AUTO
+    return QWEN4_EFFORT_MAP[level]
 
 
 TOKEN_CAP_HINT = ('to cap the thinking in tokens, set "thinking_budget" (the dashboard\'s Thinking budget) - '
@@ -480,15 +547,77 @@ def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     return with_system_note(messages, json_instruction(schema if isinstance(schema, dict) else None))
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def _merge_thinking_kwargs(explicit_thinking: list[bool], raw_efforts: list, preserve_thinking) -> dict:
+    """Resolve thinking / reasoning_effort / preserve_thinking parameters consistently and reject conflicts."""
+    kwargs: dict = {}
+    et: bool | None = None
+    for val in explicit_thinking:
+        if not isinstance(val, bool):
+            raise ValueError(f"enable_thinking must be a boolean, got {val!r}")
+        if et is not None and et != val:
+            raise ValueError("Conflicting thinking settings: enable_thinking set to both true and false.")
+        et = val
+    eff_kwargs: dict = {}
+    eff_raw = None
+    for raw in raw_efforts:
+        if raw is None or raw == "":
+            continue
+        ek = effort_kwargs(raw)
+        if not ek:
+            continue
+        if eff_kwargs:
+            prev_off = eff_kwargs.get("enable_thinking") is False
+            cur_off = ek.get("enable_thinking") is False
+            if prev_off != cur_off:
+                raise ValueError(f"Conflicting thinking settings: reasoning_effort={eff_raw!r} and {raw!r}.")
+        eff_kwargs = ek
+        eff_raw = raw
+    eff_disables = eff_kwargs.get("enable_thinking") is False
+    eff_enables = "reasoning_effort" in eff_kwargs and eff_kwargs["reasoning_effort"] != AUTO
+    if et is True and eff_disables:
+        raise ValueError(f"Conflicting thinking settings: enable_thinking=true with reasoning_effort={eff_raw}.")
+    if et is False and eff_enables:
+        raise ValueError(f"Conflicting thinking settings: enable_thinking=false with reasoning_effort={eff_raw}.")
+    if eff_kwargs:
+        kwargs.update(eff_kwargs)
+    if et is not None:
+        kwargs["enable_thinking"] = et
+        if et is False and kwargs.get("reasoning_effort") == AUTO:
+            kwargs.pop("reasoning_effort", None)
+            kwargs.pop("effort_name", None)
+    if preserve_thinking is not None:
+        if not isinstance(preserve_thinking, bool):
+            raise ValueError(f"preserve_thinking must be a boolean, got {preserve_thinking!r}")
+        kwargs["preserve_thinking"] = preserve_thinking
+    return kwargs
+
+
+def openai_to_messages(req: dict, *, keep_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     messages = []
     for m in req.get("messages", []):
         role = m.get("role")
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
+        if role == "tool" and m.get("tool_call_id") is not None:
+            out["tool_call_id"] = m["tool_call_id"]
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif m.get("reasoning"):
+            out["reasoning_content"] = m["reasoning"]
+        # Qwen4's chat_template.jinja does not parse inline <think>...</think> out of assistant content
+        # (it always emits <think>{reasoning}</think>{content}). Extract inline reasoning blocks into
+        # reasoning_content so replayed client history never produces double <think></think><think>...
+        if keep_system and role == "assistant" and isinstance(out["content"], str):
+            c = out["content"]
+            if c.lstrip().startswith(THINK_START) and THINK_END in c:
+                i = c.index(THINK_START) + len(THINK_START)
+                j = c.index(THINK_END)
+                if j >= i:
+                    thought = c[i:j].strip()
+                    if thought and not out.get("reasoning_content"):
+                        out["reasoning_content"] = thought
+                    out["content"] = c[j + len(THINK_END):].lstrip("\n")
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -496,7 +625,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                if args is not None and not isinstance(args, dict):
+                    raise ValueError("tool_calls[].function.arguments must be a JSON object")
+                call_obj = {"function": {"name": fn.get("name"), "arguments": args or {}}}
+                if c.get("id") is not None:
+                    call_obj["id"] = c["id"]
+                calls.append(call_obj)
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -506,27 +640,60 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     tc = req.get("tool_choice")
     if tc == "none":   # the tools stay declared to the client, but none is offered to the model
         tools = None
-    kwargs = {}
-    # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
+    # OpenAI Chat Completions: "reasoning_effort"; Responses / OpenRouter / Hermes style:
+    # "reasoning": {"effort": ..., "enabled": false, "exclude": true};
+    # Anthropic-compat: "thinking": {"type": "disabled" | "enabled", "budget_tokens": N};
+    # vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low", "preserve_thinking": false}}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-    kwargs.update(effort_kwargs(req.get("reasoning_effort", reasoning.get("effort"))))
-    # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
-        if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
-    if req.get("enable_thinking") is False:
-        kwargs["enable_thinking"] = False
+    thinking_obj = req.get("thinking") if isinstance(req.get("thinking"), dict) else {}
+    ctk = req.get("chat_template_kwargs")
+    if ctk is not None and not isinstance(ctk, dict):
+        raise ValueError("chat_template_kwargs must be a JSON object")
+    ctk = ctk or {}
+    explicit_thinking = []
+    if "enabled" in reasoning and reasoning["enabled"] is not None:
+        if not isinstance(reasoning["enabled"], bool):
+            raise ValueError(f"reasoning.enabled must be a boolean, got {reasoning['enabled']!r}")
+        explicit_thinking.append(reasoning["enabled"])
+    if thinking_obj:
+        ttype = thinking_obj.get("type")
+        if ttype == "disabled":
+            explicit_thinking.append(False)
+        elif ttype == "enabled":
+            explicit_thinking.append(True)
+    if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+        explicit_thinking.append(ctk["enable_thinking"])
+    if "enable_thinking" in req and req["enable_thinking"] is not None:
+        explicit_thinking.append(req["enable_thinking"])
+    raw_efforts = []
+    if "reasoning_effort" in req and req["reasoning_effort"] is not None:
+        raw_efforts.append(req["reasoning_effort"])
+    elif "effort" in reasoning and reasoning["effort"] is not None:
+        raw_efforts.append(reasoning["effort"])
+    if "reasoning_effort" in ctk and ctk["reasoning_effort"] is not None:
+        raw_efforts.append(ctk["reasoning_effort"])
+    preserve_thinking = req.get("preserve_thinking")
+    if preserve_thinking is None and "preserve_thinking" in ctk:
+        preserve_thinking = ctk["preserve_thinking"]
+    kwargs = _merge_thinking_kwargs(explicit_thinking, raw_efforts, preserve_thinking)
+    if not raw_efforts and thinking_obj and thinking_obj.get("type") != "disabled" and thinking_obj.get("budget_tokens"):
+        if kwargs.get("enable_thinking") is not False:
+            kwargs.update(budget_effort(thinking_obj["budget_tokens"]))
+    if "exclude" in reasoning and reasoning["exclude"] is not None:
+        if not isinstance(reasoning["exclude"], bool):
+            raise ValueError(f"reasoning.exclude must be a boolean, got {reasoning['exclude']!r}")
+        if reasoning["exclude"]:
+            kwargs["_exclude_reasoning"] = True
     # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
     if tools and tc == "required":
         kwargs["_force_tool"] = ""
     elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
         kwargs["_force_tool"] = tc["function"]["name"]
-    return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
+    messages = _json_format_note(req, messages)
+    return (messages if keep_system else _late_system_to_user(messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, *, keep_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     messages = []
     system = req.get("system")
     if system:
@@ -550,9 +717,14 @@ def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dic
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
+                if block.get("id") is not None:
+                    call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
+                tmsg = {"role": "tool", "content": _parts_of(block.get("content"))}
+                if block.get("tool_use_id") is not None:
+                    tmsg["tool_call_id"] = block["tool_use_id"]
+                messages.append(tmsg)
         if text or calls or reasoning:
             out = {"role": m["role"], "content": "".join(text)}
             if reasoning:
@@ -565,25 +737,43 @@ def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dic
     tools = stable_tool_order(tools)
     if isinstance(req.get("tool_choice"), dict) and req["tool_choice"].get("type") == "none":
         tools = None
-    kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
-    # "output_config": {"effort": "low" | "medium" | "high"}
+    # "output_config": {"effort": "low" | "medium" | "high" | "xhigh"}
     thinking = req.get("thinking")
     effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
-    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
-        kwargs["enable_thinking"] = False
-    elif effort is not None and effort != "":
-        kwargs.update(effort_kwargs(effort))
-    elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
-    if req.get("enable_thinking") is False:
-        kwargs["enable_thinking"] = False
+    ctk = req.get("chat_template_kwargs")
+    if ctk is not None and not isinstance(ctk, dict):
+        raise ValueError("chat_template_kwargs must be a JSON object")
+    ctk = ctk or {}
+    explicit_thinking = []
+    if isinstance(thinking, dict):
+        ttype = thinking.get("type")
+        if ttype == "disabled":
+            explicit_thinking.append(False)
+        elif ttype == "enabled":
+            explicit_thinking.append(True)
+    if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+        explicit_thinking.append(ctk["enable_thinking"])
+    if "enable_thinking" in req and req["enable_thinking"] is not None:
+        explicit_thinking.append(req["enable_thinking"])
+    raw_efforts = []
+    if effort is not None and effort != "":
+        raw_efforts.append(effort)
+    if "reasoning_effort" in ctk and ctk["reasoning_effort"] is not None:
+        raw_efforts.append(ctk["reasoning_effort"])
+    preserve_thinking = req.get("preserve_thinking")
+    if preserve_thinking is None and "preserve_thinking" in ctk:
+        preserve_thinking = ctk["preserve_thinking"]
+    kwargs = _merge_thinking_kwargs(explicit_thinking, raw_efforts, preserve_thinking)
+    if not raw_efforts and isinstance(thinking, dict) and thinking.get("type") != "disabled" and thinking.get("budget_tokens"):
+        if kwargs.get("enable_thinking") is not False:
+            kwargs.update(budget_effort(thinking["budget_tokens"]))
     tc = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}
     if tools and tc.get("type") == "any":            # a call is required: the answer starts with it
         kwargs["_force_tool"] = ""
     elif tools and tc.get("type") == "tool" and tc.get("name"):
         kwargs["_force_tool"] = tc["name"]
-    return _late_system_to_user(messages), tools, kwargs
+    return (messages if keep_system else _late_system_to_user(messages)), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -614,6 +804,7 @@ class Event:
     logprobs: list | None = None   # a text event's tokens' OpenAI logprobs entries (a request that asked: Service.run)
 
 
+THINK_START = "<think>"
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
@@ -622,13 +813,17 @@ ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K<
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
 
 
+def _reject_non_json_constant(_):
+    raise ValueError("non-finite JSON constant")
+
+
 def _arg_value(value: str, declared) -> object:
     """A parameter's text as the client gets it: as written when the schema says string, else JSON-decoded when it
     parses (numbers, booleans, objects, arrays), else as written."""
     if declared == "string":
         return value
     try:
-        return json.loads(value)
+        return json.loads(value, parse_constant=_reject_non_json_constant)
     except ValueError:
         return value
 
@@ -698,17 +893,13 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         if value.endswith("\n"):
             value = value[:-1]
         declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = _arg_value(value, declared)
     return ToolCall(name=name, arguments=args)
 
 
 THINK_AGAIN = "\x00think\x00"   # InklingRewriter -> OutputParser: a reasoning block opens (never in model text)
+QWEN4_THINK_OPEN = "\x00q4_think_open\x00"    # server -> OutputParser: Qwen4 control token <think> (id 248068)
+QWEN4_THINK_CLOSE = "\x00q4_think_close\x00"  # server -> OutputParser: Qwen4 control token </think> (id 248069)
 
 
 INKLING_EFFORT = ("none", "minimal", "low", "medium", "high", "xhigh", "max")   # (its template's effort_map)
@@ -900,9 +1091,13 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 strict_tools: bool = False, single_tool: bool = False, inkling: bool = False):
+                 strict_tools: bool = False, single_tool: bool = False, inkling: bool = False,
+                 qwen4: bool = False, suppress_reasoning: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.rewriter = InklingRewriter(thinking, tools) if inkling else None
+        self.qwen4 = bool(qwen4)
+        self.qwen4_open_pending = bool(qwen4)
+        self.suppress_reasoning = bool(suppress_reasoning)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
@@ -1106,7 +1301,7 @@ class OutputParser:
                     if value.endswith("\n"):
                         value = value[:-1]
                 try:
-                    v = json.loads(value)
+                    v = json.loads(value, parse_constant=_reject_non_json_constant)
                 except ValueError:
                     v = value
                 args(json.dumps(v, ensure_ascii=False))
@@ -1146,27 +1341,83 @@ class OutputParser:
             delta = self.rewriter.feed(delta)
         return self._feed(delta)
 
+    def _emit_reasoning(self, out: list[Event], text: str) -> None:
+        if text and not self.suppress_reasoning:
+            out.append(Event("reasoning", text))
+
+    def _qwen4_consume_open(self) -> bool:
+        """Consume one or more leading <think> protocol markers on Qwen4, holding partial prefixes across chunks.
+        Returns True when the caller should wait for more characters before continuing."""
+        open_tags = (THINK_START, QWEN4_THINK_OPEN)
+        while self.qwen4_open_pending:
+            lead = len(self.buf) - len(self.buf.lstrip(" \t\r\n"))
+            probe = self.buf[lead:]
+            if not probe:
+                return True
+            matched = next((t for t in open_tags if probe.startswith(t)), None)
+            if matched is not None:
+                self.buf = probe[len(matched):]
+                self.state = "reasoning"
+                continue
+            if any(len(probe) < len(t) and t.startswith(probe) for t in open_tags):
+                return True
+            self.qwen4_open_pending = False
+        return False
+
     def _feed(self, delta: str) -> list[Event]:
         if self.finished:
             return []
         self.buf += delta
         out: list[Event] = []
+        # Qwen4's prompt already opens the assistant's thinking block. Some engine/model
+        # paths nevertheless emit a second <think> as the first generated marker (or emit
+        # <think> when thinking was disabled). Hold partial spellings across chunks and
+        # consume that marker as protocol syntax.
+        if self.qwen4_open_pending and self._qwen4_consume_open():
+            return out
+
         while True:
             if self.state != "content" and THINK_AGAIN in self.buf:
                 self.buf = self.buf.replace(THINK_AGAIN, "")    # (already reasoning; in a call: not an opening)
             if self.state == "reasoning":
-                i = self.buf.find(THINK_END)
-                if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
-                    if len(self.buf) > keep:
-                        out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
-                        self.buf = self.buf[len(self.buf) - keep:]
-                    return out
-                if i:
-                    out.append(Event("reasoning", self.buf[:i]))
-                self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead = "content", True
-                self.fence, self.line, self.ticks = "", "", 0
+                if self.qwen4:
+                    rtags = (THINK_END, QWEN4_THINK_CLOSE, QWEN4_THINK_OPEN, THINK_START) + (
+                        (CALL_START,) if self.schemas else ()
+                    )
+                    hits = [(idx, tag) for tag in rtags for idx in (self.buf.find(tag),) if idx >= 0]
+                    if not hits:
+                        keep = self._hold(self.buf, rtags)
+                        if len(self.buf) > keep:
+                            self._emit_reasoning(out, self.buf[:len(self.buf) - keep])
+                            self.buf = self.buf[len(self.buf) - keep:]
+                        return out
+                    i, tag = min(hits)
+                    if i:
+                        self._emit_reasoning(out, self.buf[:i])
+                    self.buf = self.buf[i + len(tag):]
+                    if tag in (QWEN4_THINK_OPEN, THINK_START):
+                        continue
+                    if tag == CALL_START:
+                        # Model forgot </think> before starting a tool call: auto-close reasoning into call state.
+                        self.state = "call"
+                        self._call_resume = 0
+                        self.fence, self.line, self.ticks = "", "", 0
+                        continue
+                    self.state, self.lead = "content", True
+                    self.fence, self.line, self.ticks = "", "", 0
+                else:
+                    i = self.buf.find(THINK_END)
+                    if i < 0:
+                        keep = self._hold(self.buf, (THINK_END,))
+                        if len(self.buf) > keep:
+                            self._emit_reasoning(out, self.buf[:len(self.buf) - keep])
+                            self.buf = self.buf[len(self.buf) - keep:]
+                        return out
+                    if i:
+                        self._emit_reasoning(out, self.buf[:i])
+                    self.buf = self.buf[i + len(THINK_END):]
+                    self.state, self.lead = "content", True
+                    self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
                 if self.lead and self.rewriter is None:              # legacy GLM/Qwen newline policy
                     stripped = self.buf.lstrip("\n")
@@ -1182,27 +1433,47 @@ class OutputParser:
                         out.append(Event("content", self._track(text)))
                     self.buf, self.state = self.buf[m + len(THINK_AGAIN):], "reasoning"
                     continue
-                i = self.buf.find(CALL_START)
-                if i < 0:
-                    # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
-                    # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                tags = (CALL_START, THINK_START, THINK_END, QWEN4_THINK_OPEN, QWEN4_THINK_CLOSE) if self.qwen4 else (CALL_START,)
+                hits = [(idx, tag) for tag in tags for idx in (self.buf.find(tag),) if idx >= 0]
+                if not hits:
+                    # Hold a partial tag AND the newlines before it: if a tool call or think marker follows,
+                    # they are dropped, so emitting them early would make streamed and whole outputs differ.
+                    j = len(self.buf) - self._hold(self.buf, tags)
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
-                # a <tool_call> inside a code fence or inline code of the answer is a quoted example -
-                # text, never a call (an example `rm -rf` must not run).  The text before it decides, so streamed and
-                # whole outputs agree; one at the top level, mid-sentence too, is a call as before.
-                snap = (self.fence, self.line, self.ticks)
-                self._track(self.buf[:i])
-                in_code = self._in_code()
-                self.fence, self.line, self.ticks = snap
-                if in_code:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                i, tag = min(hits)
+                # Real Qwen4 control tokens (248068/248069 -> QWEN4_THINK_OPEN/CLOSE) are ALWAYS protocol
+                # markup, even if the model left a backtick or code fence unclosed. Literal text spellings
+                # (<tool_call>, <think>, </think>) inside code fences/inline code remain quoted text.
+                if tag not in (QWEN4_THINK_OPEN, QWEN4_THINK_CLOSE):
+                    snap = (self.fence, self.line, self.ticks)
+                    self._track(self.buf[:i])
+                    in_code = self._in_code()
+                    self.fence, self.line, self.ticks = snap
+                    if in_code:
+                        out.append(Event("content", self._track(self.buf[:i + len(tag)])))
+                        self.buf = self.buf[i + len(tag):]
+                        continue
+                if tag in (THINK_START, QWEN4_THINK_OPEN):
+                    prefix = self.buf[:i].rstrip("\n")
+                    if prefix:
+                        out.append(Event("content", self._track(prefix)))
+                    self.buf = self.buf[i + len(tag):]
+                    self.state = "reasoning"
+                    self.qwen4_open_pending = True
+                    if self._qwen4_consume_open():
+                        return out
+                    continue
+                if tag in (THINK_END, QWEN4_THINK_CLOSE):
+                    prefix = self.buf[:i].rstrip("\n")
+                    if prefix:
+                        out.append(Event("content", self._track(prefix)))
+                    self.buf = self.buf[i + len(tag):]
+                    self.lead = True
                     continue
                 if self.rewriter is not None:
                     prefix = self.buf[:i]
@@ -1274,9 +1545,51 @@ class OutputParser:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
             return []
-        out = self._feed(self.rewriter.finish()) if self.rewriter is not None else []
+        out: list[Event] = []
+        if self.qwen4_open_pending:
+            lead = len(self.buf) - len(self.buf.lstrip(" \t\r\n"))
+            probe = self.buf[lead:]
+            open_tags = (THINK_START, QWEN4_THINK_OPEN)
+            matched = next((t for t in open_tags if probe.startswith(t)), None)
+            if matched is not None:
+                self.buf = probe[len(matched):]
+                self.state = "reasoning"
+                self.qwen4_open_pending = False
+                if self.buf:
+                    out.extend(self._feed(""))
+            elif probe and any(len(probe) < len(t) and t.startswith(probe) for t in open_tags):
+                self.buf = ""  # incomplete protocol marker at start: never expose it
+                self.qwen4_open_pending = False
+            else:
+                self.qwen4_open_pending = False
+                if self.buf:
+                    out.extend(self._feed(""))
+        if self.rewriter is not None:
+            out.extend(self._feed(self.rewriter.finish()))
         if self.finished:
             return out
+        if self.qwen4 and self.buf:
+            if self.state == "reasoning":
+                cut = 0
+                for tag, min_len in ((THINK_END, 2), (THINK_START, 3), (CALL_START, 3)):
+                    n = self._hold(self.buf, (tag,))
+                    if n >= min_len and n > cut:
+                        cut = n
+                if cut:
+                    self.buf = self.buf[:-cut]
+            elif self.state == "content":
+                cut = 0
+                for tag, min_len in ((THINK_END, 2), (THINK_START, 3), (CALL_START, 3)):
+                    n = self._hold(self.buf, (tag,))
+                    if n >= min_len and n > cut:
+                        cut = n
+                if cut:
+                    snap = (self.fence, self.line, self.ticks)
+                    self._track(self.buf[:-cut])
+                    in_code = self._in_code()
+                    self.fence, self.line, self.ticks = snap
+                    if not in_code:
+                        self.buf = self.buf[:-cut]
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:
@@ -1290,8 +1603,10 @@ class OutputParser:
                 out.append(Event("tool_incomplete", complete=False))
                 self.buf = ""
                 return out
-            kind = {"reasoning": "reasoning", "content": "content"}.get(self.state, "content")
-            text = self.buf if self.state != "call" else CALL_START + self.buf
-            out.append(Event(kind, text))
+            if self.state == "reasoning":
+                self._emit_reasoning(out, self.buf)
+            else:
+                text = self.buf if self.state != "call" else CALL_START + self.buf
+                out.append(Event("content", text))
             self.buf = ""
         return out
