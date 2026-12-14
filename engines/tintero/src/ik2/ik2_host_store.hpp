@@ -33,7 +33,9 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #endif
+#include <chrono>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -623,6 +625,8 @@ struct HostExpertStore {
     using AllocFn = std::function<uint8_t*(size_t)>;
     using FreeFn = std::function<void(uint8_t*)>;
     using WaitFenceFn = std::function<void(uint64_t)>;
+    using RegisterFn = std::function<bool(void*, size_t)>;
+    using UnregisterFn = std::function<void(void*)>;
     // Optional callback returning >= 0 (VRAM hotness score) if expert (l, e) is currently resident
     // in VRAM and safe to reclaim from RAM, or -1 if it is not in VRAM.
     using VramScoreFn = std::function<int(int, int)>;
@@ -630,29 +634,49 @@ struct HostExpertStore {
     static constexpr int kReservedOwner = -2;
 
     struct Pool {
+        static constexpr int kSlabSlots = 64; // ~90-110 MiB per dynamic CUDA-pinned slab
         size_t slot_bytes = 0;
         int n_slots = 0;
         int n_layers = 0;
+        int n_slabs = 0;
         int clock_hand = 0;
         int vram_reclaim_hand = 0;
         int free_slots = 0;
+        int free_pinned_slots = 0;    // free slots inside currently pinned slabs
+        int resident_slots = 0;       // total slots across currently pinned slabs
         uint8_t* data = nullptr;
+        size_t data_bytes = 0;
+        bool mmap_backed = false;
         std::vector<int> owner;       // slot -> expert idx (l * E + e), -1 if free, kReservedOwner if uncommitted
         std::vector<uint8_t> freq;    // clock / LFU score [0..7]
         std::vector<uint64_t> stamp;  // last access tick (protects current-batch slots)
         std::vector<uint64_t> fence;  // DMA fence sequence (must wait before overwriting)
         std::vector<uint16_t> pin;    // active async CPU-reader pin refcount (blocks eviction)
+        std::vector<uint8_t> slab_pinned; // 1 if slab is cudaHostRegister'd & resident, 0 if MADV_DONTNEED'd
+
+        int slab_begin(int b) const { return b * kSlabSlots; }
+        int slab_end(int b) const { return std::min(n_slots, (b + 1) * kSlabSlots); }
+        uint8_t* slab_ptr(int b) const { return data + (size_t)slab_begin(b) * slot_bytes; }
+        size_t slab_bytes(int b) const { return (size_t)(slab_end(b) - slab_begin(b)) * slot_bytes; }
+        bool slot_is_pinned(int s) const {
+            return !mmap_backed || (s >= 0 && (s / kSlabSlots) < n_slabs && slab_pinned[s / kSlabSlots] != 0);
+        }
     };
 
     int n_layers = 0;
     int E = 0;
     bool active = false;
     bool all_in_ram = false;
+    bool elastic_slabs = false;       // true when Pool::data uses on-demand cudaHostRegister/Unregister + MADV_DONTNEED slabs
+    size_t ram_headroom_bytes = 0;    // target OS MemAvailable floor (0 = disabled)
+    size_t cached_avail_bytes = 0;
+    std::chrono::steady_clock::time_point last_mem_check{};
     uint64_t tick = 0;
     uint64_t ram_hits = 0;
     uint64_t disk_hits = 0;
     uint64_t disk_bytes = 0;
     uint64_t demotes = 0;
+    uint64_t trimmed_slots = 0;
 
     std::vector<DirectFile> files;
     std::vector<DiskExpertLoc> disk;   // [n_layers * E]
@@ -667,6 +691,8 @@ struct HostExpertStore {
     AllocFn alloc_fn;
     FreeFn free_fn;
     WaitFenceFn wait_fence_fn;
+    RegisterFn register_fn;
+    UnregisterFn unregister_fn;
 
     HostExpertStore() = default;
     ~HostExpertStore() { release(); }
@@ -675,9 +701,30 @@ struct HostExpertStore {
 
     void release() {
         io_pool.stop();
+        for (auto& p : pools) {
+            if (p.data) {
+#if defined(__linux__)
+                if (p.mmap_backed) {
+                    if (unregister_fn) {
+                        for (int b = 0; b < p.n_slabs; ++b) {
+                            if (p.slab_pinned[b]) {
+                                unregister_fn(p.slab_ptr(b));
+                                p.slab_pinned[b] = 0;
+                            }
+                        }
+                    }
+                    ::munmap(p.data, p.data_bytes);
+                } else
+#endif
+                if (free_fn) {
+                    free_fn(p.data);
+                }
+                p.data = nullptr;
+                p.data_bytes = 0;
+                p.mmap_backed = false;
+            }
+        }
         if (free_fn) {
-            for (auto& p : pools)
-                if (p.data) free_fn(p.data), p.data = nullptr;
             for (auto* b : stage_bufs)
                 if (b) free_fn(b);
         }
@@ -689,6 +736,7 @@ struct HostExpertStore {
         loc.clear();
         active = false;
         all_in_ram = false;
+        elastic_slabs = false;
     }
 
     size_t total_ram_bytes() const {
@@ -696,10 +744,221 @@ struct HostExpertStore {
         for (const auto& p : pools) b += (size_t)p.n_slots * p.slot_bytes;
         return b;
     }
+    size_t resident_ram_bytes() const {
+        size_t b = 0;
+        for (const auto& p : pools) {
+            b += (size_t)(p.mmap_backed ? p.resident_slots : p.n_slots) * p.slot_bytes;
+        }
+        return b;
+    }
     int total_ram_slots() const {
         int s = 0;
         for (const auto& p : pools) s += p.n_slots;
         return s;
+    }
+    int resident_ram_slots() const {
+        int s = 0;
+        for (const auto& p : pools) s += p.mmap_backed ? p.resident_slots : p.n_slots;
+        return s;
+    }
+
+    bool is_stage_ptr(const uint8_t* ptr) const {
+        for (const auto* b : stage_bufs) {
+            if (b == ptr) return true;
+        }
+        return false;
+    }
+
+    size_t refresh_avail_ram(bool force = false) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && last_mem_check.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_mem_check).count() < 1000) {
+            return cached_avail_bytes;
+        }
+        last_mem_check = now;
+        cached_avail_bytes = query_host_ram().avail;
+        return cached_avail_bytes;
+    }
+
+    bool can_grow_new_page(size_t extra_margin = (size_t(256) << 20)) {
+        if (!elastic_slabs || ram_headroom_bytes == 0) return true;
+        const size_t avail = refresh_avail_ram(false);
+        return avail > ram_headroom_bytes + extra_margin;
+    }
+
+    bool pin_slab(Pool& P, int b) {
+#if defined(__linux__)
+        if (!P.mmap_backed || b < 0 || b >= P.n_slabs) return false;
+        if (P.slab_pinned[b]) return true;
+        const size_t sb = P.slab_bytes(b);
+        if (!register_fn || !register_fn(P.slab_ptr(b), sb)) return false;
+        P.slab_pinned[b] = 1;
+        const int cnt = P.slab_end(b) - P.slab_begin(b);
+        P.resident_slots += cnt;
+        P.free_pinned_slots += cnt;
+        cached_avail_bytes = (cached_avail_bytes > sb) ? (cached_avail_bytes - sb) : 0;
+        return true;
+#else
+        (void)P;
+        (void)b;
+        return false;
+#endif
+    }
+
+    void unpin_slab(Pool& P, int b) {
+#if defined(__linux__)
+        if (!P.mmap_backed || b < 0 || b >= P.n_slabs || !P.slab_pinned[b]) return;
+        const size_t sb = P.slab_bytes(b);
+        if (unregister_fn) unregister_fn(P.slab_ptr(b));
+        ::madvise(P.slab_ptr(b), sb, MADV_DONTNEED);
+        P.slab_pinned[b] = 0;
+        const int cnt = P.slab_end(b) - P.slab_begin(b);
+        P.resident_slots = (P.resident_slots >= cnt) ? (P.resident_slots - cnt) : 0;
+        P.free_pinned_slots = (P.free_pinned_slots >= cnt) ? (P.free_pinned_slots - cnt) : 0;
+        trimmed_slots += (uint64_t)cnt;
+#else
+        (void)P;
+        (void)b;
+#endif
+    }
+
+    // Reclaim coldest pinned slabs back to the OS via hot-expert compaction + cudaHostUnregister
+    // + MADV_DONTNEED until resident bytes <= target_bytes.
+    size_t trim_cold_bytes(size_t target_resident_bytes, uint8_t max_freq_cap = 7, uint64_t protect_tick = 0) {
+        (void)max_freq_cap;
+        if (!active || !elastic_slabs) return 0;
+        size_t freed = 0;
+        while (resident_ram_bytes() > target_resident_bytes) {
+            int best_pi = -1;
+            int best_b = -1;
+            int64_t best_score = std::numeric_limits<int64_t>::max();
+            for (int pi = 0; pi < (int)pools.size(); ++pi) {
+                const Pool& P = pools[pi];
+                if (!P.mmap_backed) continue;
+                for (int b = 0; b < P.n_slabs; ++b) {
+                    if (!P.slab_pinned[b]) continue;
+                    const int beg = P.slab_begin(b);
+                    const int end = P.slab_end(b);
+                    bool blocked = false;
+                    int64_t score = 0;
+                    for (int s = beg; s < end; ++s) {
+                        if (P.pin[s] > 0 || P.owner[s] == kReservedOwner ||
+                            (protect_tick != 0 && P.stamp[s] == protect_tick)) {
+                            blocked = true;
+                            break;
+                        }
+                        if (P.owner[s] >= 0) score += 1 + int64_t(P.freq[s]) * 4;
+                    }
+                    if (!blocked && score < best_score) {
+                        best_score = score;
+                        best_pi = pi;
+                        best_b = b;
+                    }
+                }
+            }
+            if (best_pi < 0 || best_b < 0) break;
+
+            Pool& P = pools[best_pi];
+            const int beg = P.slab_begin(best_b);
+            const int end = P.slab_end(best_b);
+            const size_t sb = P.slab_bytes(best_b);
+
+            // Rescue hot experts (freq >= 2) from the doomed slab into empty or colder slots
+            // in surviving pinned slabs so idle trim / pressure shrink preserves the hot core.
+            for (int s = beg; s < end; ++s) {
+                const int own = P.owner[s];
+                if (own < 0 || P.freq[s] < 2) continue;
+                int dst_s = -1;
+                int dst_freq = int(P.freq[s]);
+                for (int b2 = 0; b2 < P.n_slabs; ++b2) {
+                    if (b2 == best_b || !P.slab_pinned[b2]) continue;
+                    const int b2_beg = P.slab_begin(b2);
+                    const int b2_end = P.slab_end(b2);
+                    for (int s2 = b2_beg; s2 < b2_end; ++s2) {
+                        if (P.owner[s2] == -1) {
+                            dst_s = s2;
+                            dst_freq = -1;
+                            break;
+                        }
+                        if (P.owner[s2] >= 0 && P.pin[s2] == 0 &&
+                            (protect_tick == 0 || P.stamp[s2] != protect_tick) &&
+                            int(P.freq[s2]) < dst_freq) {
+                            dst_s = s2;
+                            dst_freq = int(P.freq[s2]);
+                        }
+                    }
+                    if (dst_freq == -1) break;
+                }
+                if (dst_s >= 0) {
+                    if (P.fence[s] != 0 && wait_fence_fn) {
+                        wait_fence_fn(P.fence[s]);
+                        P.fence[s] = 0;
+                    }
+                    if (P.fence[dst_s] != 0 && wait_fence_fn) {
+                        wait_fence_fn(P.fence[dst_s]);
+                        P.fence[dst_s] = 0;
+                    }
+                    if (P.owner[dst_s] >= 0) {
+                        loc[P.owner[dst_s]] = -1;
+                    } else {
+                        if (P.free_pinned_slots > 0) --P.free_pinned_slots;
+                        if (P.free_slots > 0) --P.free_slots;
+                    }
+                    std::memcpy(P.data + (size_t)dst_s * P.slot_bytes,
+                                P.data + (size_t)s * P.slot_bytes,
+                                disk[own].slot_bytes());
+                    P.owner[dst_s] = own;
+                    P.freq[dst_s] = P.freq[s];
+                    P.stamp[dst_s] = P.stamp[s];
+                    P.fence[dst_s] = 0;
+                    loc[own] = dst_s;
+
+                    P.owner[s] = -1;
+                    P.freq[s] = 0;
+                    P.stamp[s] = 0;
+                    P.fence[s] = 0;
+                    ++P.free_pinned_slots;
+                    ++P.free_slots;
+                }
+            }
+
+            // Evict any remaining cold slots in the doomed slab and wait on in-flight DMA.
+            for (int s = beg; s < end; ++s) {
+                if (P.fence[s] != 0 && wait_fence_fn) {
+                    wait_fence_fn(P.fence[s]);
+                    P.fence[s] = 0;
+                }
+                if (P.owner[s] >= 0) {
+                    loc[P.owner[s]] = -1;
+                    P.owner[s] = -1;
+                    P.freq[s] = 0;
+                    P.stamp[s] = 0;
+                    ++P.free_pinned_slots;
+                    ++P.free_slots;
+                }
+            }
+            unpin_slab(P, best_b);
+            freed += sb;
+        }
+        if (freed > 0) refresh_avail_ram(true);
+        return freed;
+    }
+
+    // Real-time OS MemAvailable headroom governor with 256 MiB hysteresis dead-band so normal
+    // desktop/browser RAM jitter never triggers pin/unpin thrashing mid-decode.
+    size_t enforce_headroom(bool force_check = false, uint64_t protect_tick = 0) {
+        if (!active || !elastic_slabs || ram_headroom_bytes == 0) return 0;
+        const size_t avail = refresh_avail_ram(force_check);
+        const size_t hyst = force_check ? 0 : (size_t(256) << 20);
+        const size_t trigger = (ram_headroom_bytes > hyst) ? (ram_headroom_bytes - hyst) : 0;
+        if (avail >= trigger) return 0;
+        const size_t deficit = (ram_headroom_bytes - avail) + (size_t(128) << 20);
+        const size_t cur = resident_ram_bytes();
+        // Always keep at least 512 MiB of hottest experts so decode never stalls completely.
+        const size_t floor_b = std::min(cur, size_t(512) << 20);
+        const size_t target = (cur > deficit + floor_b) ? (cur - deficit) : floor_b;
+        if (target >= cur) return 0;
+        return trim_cold_bytes(target, 7, protect_tick);
     }
 
     bool has_in_ram(int l, int e) const { return active && loc[(size_t)l * E + e] >= 0; }
@@ -749,7 +1008,8 @@ struct HostExpertStore {
     void init(const std::vector<std::string>& shard_paths, int n_layers_in, int E_in,
               std::vector<DiskExpertLoc> disk_locs, size_t ram_budget, int io_threads, bool prefer_direct,
               AllocFn alloc_cb, FreeFn free_cb, WaitFenceFn wait_fence_cb = nullptr, int max_stage = 32,
-              bool always_stage = false) {
+              bool always_stage = false, bool use_elastic_slabs = false, size_t headroom_bytes = 0,
+              RegisterFn reg_cb = nullptr, UnregisterFn unreg_cb = nullptr) {
         release();
         n_layers = n_layers_in;
         E = E_in;
@@ -757,19 +1017,29 @@ struct HostExpertStore {
         alloc_fn = std::move(alloc_cb);
         free_fn = std::move(free_cb);
         wait_fence_fn = std::move(wait_fence_cb);
+        register_fn = std::move(reg_cb);
+        unregister_fn = std::move(unreg_cb);
+#if defined(__linux__)
+        elastic_slabs = use_elastic_slabs && static_cast<bool>(register_fn) && static_cast<bool>(unregister_fn);
+#else
+        elastic_slabs = false;
+#endif
+        ram_headroom_bytes = headroom_bytes;
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t)n_layers * E, -1);
 
         files.resize(shard_paths.size());
         for (size_t i = 0; i < shard_paths.size(); ++i) files[i].open(shard_paths[i], prefer_direct);
 
-        // Group layers by exact expert byte size (rounded up to 256 B for GPU alignment).
+        // Group layers by exact expert byte size (rounded up to 4096 B under elastic pinned slabs
+        // so per-slab cudaHostRegister/Unregister + MADV_DONTNEED is 100% page-aligned, or 256 B under static pinned).
+        const size_t align_b = elastic_slabs ? 4096u : 256u;
         std::map<size_t, std::vector<int>> by_sb;
         size_t max_sb = 0;
         size_t total_model_exp = 0;
         for (int l = 0; l < n_layers; ++l) {
             const size_t raw = disk[(size_t)l * E].slot_bytes();
-            const size_t sb = (raw + 255) / 256 * 256;
+            const size_t sb = (raw + align_b - 1) / align_b * align_b;
             by_sb[sb].push_back(l);
             max_sb = std::max(max_sb, sb);
             total_model_exp += (size_t)E * sb;
@@ -786,7 +1056,7 @@ struct HostExpertStore {
             ++pi;
         }
 
-        all_in_ram = (ram_budget >= total_model_exp);
+        all_in_ram = !elastic_slabs && (ram_budget >= total_model_exp);
         if (all_in_ram) {
             for (size_t p = 0; p < pools.size(); ++p) pools[p].n_slots = pmax[p];
         } else {
@@ -824,21 +1094,39 @@ struct HostExpertStore {
             }
         }
 
-        // Allocate pinned host buffers per pool.
+        // Allocate host buffers per pool (on-demand pinned mmap slabs when elastic_slabs is active, else static pinned).
         for (auto& P : pools) {
             if (P.n_slots <= 0) continue;
-            P.data = alloc_fn((size_t)P.n_slots * P.slot_bytes);
-            if (!P.data) throw std::bad_alloc();
+            const size_t nbytes = (size_t)P.n_slots * P.slot_bytes;
+#if defined(__linux__)
+            if (elastic_slabs) {
+                void* p = ::mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) throw std::bad_alloc();
+                P.data = static_cast<uint8_t*>(p);
+                P.data_bytes = nbytes;
+                P.mmap_backed = true;
+            } else
+#endif
+            {
+                P.data = alloc_fn(nbytes);
+                if (!P.data) throw std::bad_alloc();
+                P.data_bytes = nbytes;
+                P.mmap_backed = false;
+            }
+            P.n_slabs = (P.n_slots + Pool::kSlabSlots - 1) / Pool::kSlabSlots;
             P.owner.assign(P.n_slots, -1);
             P.freq.assign(P.n_slots, 0);
             P.stamp.assign(P.n_slots, 0);
             P.fence.assign(P.n_slots, 0);
             P.pin.assign(P.n_slots, 0);
+            P.slab_pinned.assign(P.n_slabs, P.mmap_backed ? 0 : 1);
             P.free_slots = P.n_slots;
+            P.free_pinned_slots = P.mmap_backed ? 0 : P.n_slots;
+            P.resident_slots = P.mmap_backed ? 0 : P.n_slots;
             P.vram_reclaim_hand = 0;
         }
 
-        // Allocate small staging ring if any pool has fewer slots than a batch (or caller wants streaming bypass).
+        // Allocate small pinned staging ring for disk streaming overflow when pools are full/non-evicting.
         bool need_stage = always_stage && !all_in_ram;
         for (const auto& P : pools)
             if (P.n_slots < max_stage) need_stage = true;
@@ -881,7 +1169,7 @@ struct HostExpertStore {
         const int p = layer_pool[l];
         Pool& P = pools[p];
         for (int s = 0; s < P.n_slots; ++s) {
-            if (P.owner[s] == -1) {
+            if (P.owner[s] == -1 && P.slot_is_pinned(s)) {
                 std::memcpy(P.data + (size_t)s * P.slot_bytes, src, disk[idx].slot_bytes());
                 P.owner[s] = idx;
                 P.freq[s] = init_freq;
@@ -889,6 +1177,7 @@ struct HostExpertStore {
                 P.fence[s] = 0;
                 loc[idx] = s;
                 if (P.free_slots > 0) --P.free_slots;
+                if (P.free_pinned_slots > 0) --P.free_pinned_slots;
                 return true;
             }
         }
@@ -944,6 +1233,7 @@ struct HostExpertStore {
                 P.clock_hand = 0;
                 P.vram_reclaim_hand = 0;
                 P.free_slots = P.n_slots;
+                P.free_pinned_slots = P.mmap_backed ? P.resident_slots : P.n_slots;
             }
 
             std::vector<int> free_slots;
@@ -972,11 +1262,16 @@ struct HostExpertStore {
                 const int idx = cand[i];
                 const int l = idx / E, e = idx % E;
                 P.owner[s] = idx;
+                if (P.mmap_backed && !pin_slab(P, s / Pool::kSlabSlots)) {
+                    P.owner[s] = -1;
+                    continue;
+                }
                 P.freq[s] = (!counts.empty() && counts[idx] > 0) ? 2 : 1;
                 P.stamp[s] = 0;
                 P.fence[s] = 0;
                 loc[idx] = s;
                 if (P.free_slots > 0) --P.free_slots;
+                if (P.free_pinned_slots > 0) --P.free_pinned_slots;
                 const size_t sb = disk[idx].slot_bytes();
                 jobs.push_back({l, e, (int)p, s, P.data + (size_t)s * P.slot_bytes, sb});
                 res.bytes += sb;
@@ -1063,12 +1358,42 @@ struct HostExpertStore {
     int alloc_ram_slot(Pool& P, uint64_t cur_tick, bool allow_evict = true,
                        const VramScoreFn& vram_score = nullptr, bool vram_dup_only = false) {
         if (P.n_slots <= 0) return -1;
-        if (P.free_slots > 0) {
+        if (P.mmap_backed) {
+            // Fast path 1: claim an empty slot inside an already-pinned slab (0 syscalls, 0 page faults).
+            if (P.free_pinned_slots > 0) {
+                for (int step = 0; step < P.n_slots; ++step) {
+                    const int s = P.clock_hand;
+                    P.clock_hand = (P.clock_hand + 1) % P.n_slots;
+                    if (P.owner[s] == -1 && P.slot_is_pinned(s)) {
+                        --P.free_pinned_slots;
+                        if (P.free_slots > 0) --P.free_slots;
+                        return s;
+                    }
+                }
+                P.free_pinned_slots = 0;
+            }
+            // Fast path 2: pin one fresh ~110 MiB slab on demand if OS MemAvailable headroom allows
+            // (with 256-384 MiB hysteresis buffer above headroom to prevent pin/unpin oscillation).
+            const size_t grow_margin = (allow_evict ? (size_t(256) << 20) : (size_t(384) << 20));
+            for (int b = 0; b < P.n_slabs; ++b) {
+                if (!P.slab_pinned[b]) {
+                    if (can_grow_new_page(P.slab_bytes(b) + grow_margin) && pin_slab(P, b)) {
+                        const int s = P.slab_begin(b);
+                        --P.free_pinned_slots;
+                        if (P.free_slots > 0) --P.free_slots;
+                        P.clock_hand = (s + 1) % P.n_slots;
+                        return s;
+                    }
+                    break;
+                }
+            }
+        } else if (P.free_slots > 0) {
             for (int step = 0; step < P.n_slots; ++step) {
                 const int s = P.clock_hand;
                 P.clock_hand = (P.clock_hand + 1) % P.n_slots;
                 if (P.owner[s] == -1) {
                     --P.free_slots;
+                    if (P.free_pinned_slots > 0) --P.free_pinned_slots;
                     return s;
                 }
             }
@@ -1081,9 +1406,11 @@ struct HostExpertStore {
             for (int step = 0; step < P.n_slots; ++step) {
                 const int s = P.vram_reclaim_hand;
                 P.vram_reclaim_hand = (P.vram_reclaim_hand + 1) % P.n_slots;
+                if (!P.slot_is_pinned(s)) continue;
                 const int own = P.owner[s];
                 if (own == -1) {
                     if (P.free_slots > 0) --P.free_slots;
+                    if (P.free_pinned_slots > 0) --P.free_pinned_slots;
                     return s;
                 }
                 if (own < 0 || P.pin[s] > 0 || P.stamp[s] == cur_tick) continue;
@@ -1106,13 +1433,15 @@ struct HostExpertStore {
             }
         }
         if (!allow_evict || vram_dup_only) return -1;
-        // Fallback: LFU-clock scan across non-VRAM RAM slots.
+        // Fallback: LFU-clock scan across already-pinned non-VRAM RAM slots (0 syscalls, 0 page faults).
         for (int pass = 0; pass < 9; ++pass) {
             for (int step = 0; step < P.n_slots; ++step) {
                 const int s = P.clock_hand;
                 P.clock_hand = (P.clock_hand + 1) % P.n_slots;
+                if (!P.slot_is_pinned(s)) continue;
                 if (P.owner[s] == -1) {
                     if (P.free_slots > 0) --P.free_slots;
+                    if (P.free_pinned_slots > 0) --P.free_pinned_slots;
                     return s;
                 }
                 if (P.owner[s] < 0 || P.pin[s] > 0 || P.stamp[s] == cur_tick) continue;
@@ -1188,6 +1517,7 @@ struct HostExpertStore {
             P.fence[r.slot] = 0;
             P.stamp[r.slot] = 0;
             ++P.free_slots;
+            if (P.slot_is_pinned(r.slot)) ++P.free_pinned_slots;
         }
     }
 
@@ -1231,6 +1561,10 @@ struct HostExpertStore {
         disk_jobs.reserve(n);
         int stage_next = stage_offset;
 
+        // Periodically enforce OS MemAvailable headroom floor via slab unpin + MADV_DONTNEED.
+        if (elastic_slabs && ram_headroom_bytes > 0) {
+            enforce_headroom(false, cur_tick);
+        }
         // Pass 1: Serve RAM hits immediately and mark them protected for cur_tick.
         for (int i = 0; i < n; ++i) {
             const int l = items[i].l, e = items[i].e;
@@ -1264,6 +1598,7 @@ struct HostExpertStore {
                         P.fence[J.slot] = 0;
                         P.stamp[J.slot] = 0;
                         ++P.free_slots;
+                        if (P.slot_is_pinned(J.slot)) ++P.free_pinned_slots;
                     }
                 }
             }

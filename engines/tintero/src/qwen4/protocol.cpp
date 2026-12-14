@@ -16,6 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#if defined(__linux__)
+#include <malloc.h>
+#endif
 #include <iostream>
 #include <list>
 #include <map>
@@ -250,12 +253,15 @@ struct Session {
     }
 
     void evict_for_anchor(size_t total_need) {
+        // When persistent disk anchors are enabled, keep at most 1 hot anchor in RAM (other efforts
+        // live on NVMe SSD at 0 MiB RAM and reload in ~80 ms) so multiple effort modes don't pin ~800 MiB RAM.
+        const size_t max_ram_anchors = (!anchor_disk_dir.empty() && anchor_disk_max > 0) ? 1 : kMaxAnchorPrefixes;
         auto count_anchors = [&]() {
             size_t c = 0;
             for (const auto& e : parked_prefixes) if (e.is_anchor) ++c;
             return c;
         };
-        while (count_anchors() >= kMaxAnchorPrefixes) {
+        while (count_anchors() >= max_ram_anchors) {
             auto oldest = parked_prefixes.end();
             for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ++it) {
                 if (it->is_anchor && (oldest == parked_prefixes.end() || it->used < oldest->used)) oldest = it;
@@ -1439,9 +1445,10 @@ struct Session {
             id = next;
         }
         if (stop) reason = "cancel";
-        // Save post-generation checkpoint in host RAM (0 MiB VRAM) so multi-turn follow-ups
-        // reuse both the prompt AND all generated tokens from this turn.
-        if (cache && !archive && !stop && gpu_model && !out.empty() && !prefix.tokens.empty() &&
+        // Save post-generation checkpoint in host RAM (0 MiB VRAM) so multi-turn follow-ups,
+        // thinking-budget closes, fair slices, and cancels reuse both prompt and generated tokens.
+        // (If stopped mid-prefill, prefix.tokens was already cleared above so this is skipped.)
+        if (cache && !archive && gpu_model && !out.empty() && !prefix.tokens.empty() &&
             gpu_model->draft_steps() == 0) {
             const int gpos = gpu_model->position();
             if (gpos > static_cast<int>(req.prompt.size())) {
@@ -1555,6 +1562,31 @@ struct Session {
         if (line == "VRAM_RECLAIM") {
             const size_t free_b = gpu_model ? gpu_model->reclaim_vram_after_helper() : 0;
             std::printf("VRAM_OK %zu\n", free_b >> 20);
+            std::fflush(stdout);
+            return;
+        }
+        if (line.starts_with("TRIM_RAM")) {
+            size_t keep_mib = 2560;
+            std::istringstream iss(line);
+            std::string cmd;
+            if (iss >> cmd >> keep_mib) keep_mib = std::min<size_t>(keep_mib, 32768);
+            size_t freed_b = gpu_model ? gpu_model->trim_host_ram(keep_mib << 20) : 0;
+            // Drop disk-backed system anchors from RAM during idle trim (they reload from NVMe in ~80 ms).
+            if (!anchor_disk_dir.empty() && anchor_disk_max > 0) {
+                for (auto it = parked_prefixes.begin(); it != parked_prefixes.end(); ) {
+                    if (it->is_anchor) {
+                        freed_b += it->bytes();
+                        it = parked_prefixes.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            const size_t res_b = gpu_model ? gpu_model->host_ram_resident_bytes() : 0;
+#if defined(__linux__)
+            ::malloc_trim(0);
+#endif
+            std::printf("RAM_OK %zu %zu\n", freed_b >> 20, res_b >> 20);
             std::fflush(stdout);
             return;
         }

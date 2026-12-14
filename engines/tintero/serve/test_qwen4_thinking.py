@@ -1065,6 +1065,71 @@ class Qwen4ServiceAndApiTests(unittest.TestCase):
         self.assertEqual(text_of(evs, "reasoning"), "")
         self.assertEqual(text_of(evs, "content"), "")
 
+    def test_27_thinking_deliberation_loop_guard_and_effort_budget(self):
+        from serve.server import loop_guard_setting
+        # 1. loop_guard_setting parses 'think' / 'thinking' / '0' / '1' cleanly
+        self.assertEqual(loop_guard_setting({}, {"TINTERO_LOOP_GUARD": "think"}), "think")
+        self.assertEqual(loop_guard_setting({}, {"TINTERO_LOOP_GUARD": "0"}), False)
+        self.assertEqual(loop_guard_setting({}, {"TINTERO_LOOP_GUARD": "1"}), True)
+
+        # 2. Paraphrased deliberation-paralysis loop inside <think> is closed cleanly with </think>,
+        #    leaving the follow-up answer untouched and without injecting repetition_penalty into the answer.
+        loop_text = (
+            "Writing the calls now.\n"
+            "Hmm - OK. Let me reconsider whether to include p24/p28. Let me do p18/p29/p30 first.\n"
+            "OK - writing the three vision_analyze calls now. For real. No more deliberation.\n"
+            "Let me write them.\n"
+            "OK, actually writing them now. Three vision_analyze calls, batched: p18.jpg, p29.jpg, p30.jpg.\n"
+            "Writing the calls now.\n"
+            "Actually - let me reconsider: maybe I should just do p18/p29. Hmm. Let me do p18/p29/p30.\n"
+            "OK - writing the three vision_analyze calls now. Batched. p18/p29/p30.\n"
+            "For real. Writing.\n"
+            "OK, actually writing them now. Three vision_analyze calls, batched.\n"
+            "Writing the calls now.\n"
+            "Actually - let me reconsider: should I do p24/p28 too? Let me do the three numeric ones first.\n"
+            "OK - writing the three vision calls now. No more deliberation.\n"
+            "Let me write them.\n"
+            "OK, actually writing them now. Three vision_analyze calls, batched: p18/p29/p30.\n"
+            "Writing the calls now.\n"
+            "Hmm - OK. Let me reconsider whether to include p24/p28. Let me do p18/p29/p30 first.\n"
+            "OK - writing the three vision_analyze calls now. For real. No more deliberation.\n"
+            "Let me write them.\n"
+            "OK, actually writing them now. Three vision_analyze calls, batched: p18.jpg, p29.jpg, p30.jpg.\n"
+        )
+        loop_ids = self.tok.encode(loop_text, parse_special=False)
+        ans_text = "\n".join(f"Row {i}: identical repeated marker block alpha beta gamma delta." for i in range(1, 16))
+        ans_ids = self._encode(ans_text)
+        svc, eng = self._make_service([loop_ids, ans_ids])
+        svc.loop_guard = "think"
+        svc.think_budget = 32768
+        req = {"messages": [{"role": "user", "content": "Go"}], "reasoning_effort": "low"}
+        msgs, tools, kw = openai_to_messages(req, keep_system=True)
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 8192)
+        collected = openai_collect(list(openai_chunks(svc, req, ids, thinking, tools, max_new, threading.Event())))
+        msg = collected["choices"][0]["message"]
+        self.assertIn("Row 15:", msg["content"], "think-only guard must never interrupt repeated rows in the answer")
+        self.assertEqual(svc.loop_guard_counts["thinking_closed"], 1)
+        self.assertGreaterEqual(len(eng.calls), 2)
+        # Closing thinking must not inject repetition_penalty into the follow-up answer call
+        self.assertNotIn("repetition_penalty", eng.calls[1]["sampling"] or {})
+        # reasoning_effort='low' scales the default thinking budget down to 4096 (soft) + grace
+        self.assertEqual(eng.calls[0]["sampling"].get("_think_soft"), 4096)
+
+        # 3. Normal diverse long reasoning must NOT trigger the deliberation guard
+        diverse_lines = [
+            f"Step {i}: analyze component_{i} with parameter_{i * 7} and verify invariant_{i * 13} holds cleanly."
+            for i in range(1, 26)
+        ]
+        ok_seq = self.tok.encode("\n".join(diverse_lines), parse_special=False) + [248069] + self._encode("All good.")
+        svc2, _ = self._make_service([ok_seq])
+        svc2.loop_guard = "think"
+        svc2.think_budget = 32768
+        msgs2, tools2, kw2 = openai_to_messages({"messages": [{"role": "user", "content": "Check"}]}, keep_system=True)
+        ids2, thinking2, max_new2 = svc2.prepare(msgs2, tools2, kw2, 4096)
+        collected2 = openai_collect(list(openai_chunks(svc2, {}, ids2, thinking2, tools2, max_new2, threading.Event())))
+        self.assertEqual(collected2["choices"][0]["message"]["content"], "All good.")
+        self.assertEqual(svc2.loop_guard_counts["thinking_closed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -632,16 +632,32 @@ def model_management_setting(cfg: dict | None, env=None) -> bool:
     return bool(v) if v is not None else True
 
 
-def loop_guard_setting(cfg: dict | None, env=None) -> bool:
-    """The loop guard (serve/loop_guard.py), on unless TINTERO_LOOP_GUARD says 0 / off / false / no
-    or the run config has "loop_guard": false; the environment, when set, wins over the config."""
+def loop_guard_setting(cfg: dict | None, env=None) -> bool | str:
+    """The loop guard (serve/loop_guard.py):
+      - False: 0 / off / false / no / none
+      - 'think': think / thinking / think_only (guards <think> only; answers/tables/code untouched)
+      - True: full guard (thinking + answer)
+    Environment wins over config."""
     off = ("0", "off", "false", "no", "none")
+    think = ("think", "thinking", "think_only")
     env = os.environ if env is None else env
     v = maya_names.lookup(env, "MAYA_LOOP_GUARD")
     if v is not None and str(v).strip():
-        return str(v).strip().lower() not in off
+        s = str(v).strip().lower()
+        if s in off:
+            return False
+        if s in think:
+            return "think"
+        return True
     v = (cfg or {}).get("loop_guard")
-    return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in off:
+            return False
+        if s in think:
+            return "think"
+        return True
+    return v is not False and v != 0
 
 
 def client_stop_strings(req: dict | None) -> list[str]:
@@ -744,12 +760,13 @@ def check_request_sampling(req: dict) -> None:
         raise ValueError(f"{window_key}: -1 (the whole context), 0 (no penalties) or a positive number of tokens")
     guard = req.get("loop_guard")                   # the loop guard for this request only (serve/loop_guard.py)
     if guard is not None and not isinstance(guard, bool):
-        if isinstance(guard, str) and guard.strip().lower() in ("true", "false", "on", "off", "1", "0"):
-            req["loop_guard"] = guard.strip().lower() in ("true", "on", "1")
+        if isinstance(guard, str) and guard.strip().lower() in ("true", "false", "on", "off", "1", "0", "think", "thinking", "think_only"):
+            s = guard.strip().lower()
+            req["loop_guard"] = "think" if s in ("think", "thinking", "think_only") else (s in ("true", "on", "1"))
         elif isinstance(guard, int) and guard in (0, 1):
             req["loop_guard"] = bool(guard)
         else:
-            raise ValueError("loop_guard: true or false")
+            raise ValueError("loop_guard: true, false, or think")
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -1383,6 +1400,25 @@ class StrataEngine:
 
     def vram_reclaim(self) -> int:
         return self._vram_command("VRAM_RECLAIM")
+
+    def trim_ram(self, keep_mib: int = 2560) -> tuple[int, int]:
+        if self.multi or not self.alive() or not is_qwen4_engine(self):
+            return 0, 0
+        try:
+            self.proc.stdin.write(f"TRIM_RAM {max(0, int(keep_mib))}\n")
+            self.proc.stdin.flush()
+            reply = self.lines.get(timeout=min(30.0, request_timeout()))
+        except (OSError, queue.Empty):
+            self._end("the engine did not answer a TRIM_RAM command")
+            raise EngineDied("the engine did not answer a TRIM_RAM command") from None
+        if not reply or not reply.startswith("RAM_OK "):
+            self._end("invalid RAM reply from the engine")
+            raise EngineDied("invalid RAM reply from the engine")
+        parts = reply.split()
+        try:
+            return int(parts[1]), int(parts[2])
+        except (IndexError, ValueError):
+            return 0, 0
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -2324,7 +2360,7 @@ class PromptMemo:
     same characters, so it finds the same tokens, and goes on from there as a run over the tail alone does.  The
     marks (the literals inside messages, which stay text) come from the marked prompt, compared as it is."""
 
-    def __init__(self, tok, literals: dict[str, str], keep: int = 4):
+    def __init__(self, tok, literals: dict[str, str], keep: int = 2):
         self.tok, self.marks, self.keep = tok, {v: k for k, v in literals.items()}, keep
         self.pat = getattr(tok, "_special_re", None)
         self.longest = max((len(s) for s in getattr(tok, "special_tokens", None) or ()), default=0)
@@ -2618,6 +2654,9 @@ class Service:
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).  With
         # MAYA_GLM_SLOT_KEEP=1 the conversation in the model is kept on disk across it.
         self.idle_unload_s = 0.0
+        self.idle_trim_s = max(0.0, float(os.environ.get("TINTERO_QWEN4_IDLE_TRIM_S", "300") or 0))
+        self.idle_keep_mib = max(0, int(os.environ.get("TINTERO_QWEN4_IDLE_KEEP_MIB", "3072") or 0))
+        self._last_trimmed_at = 0.0
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
@@ -3010,16 +3049,63 @@ class Service:
         """Seconds without a request before the model unloads. Zero keeps it resident."""
         return self.idle_unload_s
 
+    def trim_ram(self, *, idle_for: float | None = None, keep_mib: int | None = None) -> tuple[str, int, int]:
+        """Release cold demand-paged host expert RAM back to the OS via MADV_DONTNEED while keeping
+        the model loaded and the hottest Zipf expert core warm for instant next-turn responses."""
+        if not hasattr(self.engine, "trim_ram"):
+            return "unsupported", 0, 0
+        if not self.fifo.acquire(blocking=False):
+            return "busy", 0, 0
+        try:
+            if not self.engine.alive():
+                return "not loaded", 0, 0
+            with self.status_lock:
+                if self.status.get("busy") or self.status.get("queued") or self.active:
+                    return "busy", 0, 0
+                if self.reload and self.reload.get("state") in ("waiting", "running"):
+                    return "busy", 0, 0
+            last_req = self.last_request_at or self.started_at
+            if idle_for is not None:
+                if self._last_trimmed_at >= last_req:
+                    return "already_trimmed", 0, 0
+                if time.time() - last_req < idle_for:
+                    return "busy", 0, 0
+            keep = self.idle_keep_mib if keep_mib is None else max(0, int(keep_mib))
+            freed_mib, resident_mib = self.engine.trim_ram(keep)
+            self._last_trimmed_at = time.time()
+            if freed_mib > 0:
+                print(f"[tintero] idle RAM trim: freed {freed_mib} MiB (hot expert core {resident_mib} MiB kept)",
+                      flush=True)
+            return "trimmed", freed_mib, resident_mib
+        finally:
+            self.fifo.release()
+
     def start_idle_unload(self):
         if not hasattr(self.engine, "close"):
             return
         if self.idle_unload_s:
             print(f"[tintero] the model unloads after {self.idle_unload_s:g} s without requests", flush=True)
+        if self.idle_trim_s:
+            print(f"[tintero] cold host RAM trims to {self.idle_keep_mib} MiB after {self.idle_trim_s:g} s idle",
+                  flush=True)
 
         def loop():
             while True:
                 limit = self.idle_limit()
-                time.sleep(max(1.0, min(30.0, (limit or 120.0) / 4)))
+                trim_s = self.idle_trim_s
+                cadence = min(
+                    [v for v in (
+                        (limit / 4) if limit else None,
+                        (trim_s / 2) if trim_s else None,
+                        30.0,
+                    ) if v is not None]
+                )
+                time.sleep(max(1.0, min(30.0, cadence)))
+                if trim_s:
+                    try:
+                        self.trim_ram(idle_for=trim_s)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[tintero] idle RAM trim: {e}", flush=True)
                 limit = self.idle_limit()
                 if not limit:
                     continue
@@ -3906,10 +3992,12 @@ class Service:
             return seq + new[j:]
         return new
 
-    def _loop_guard_on(self, sampling) -> bool:
-        """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
+    def _loop_guard_on(self, sampling) -> bool | str:
+        """The loop guard mode for this request: False, 'think', or True."""
         own = (sampling or {}).get("loop_guard")
-        return own if isinstance(own, bool) else bool(self.loop_guard)
+        if isinstance(own, bool) or own == "think":
+            return own
+        return self.loop_guard if self.loop_guard == "think" else bool(self.loop_guard)
 
     def _guard_piece(self):
         """The text of a token for the loop guard's tool-call markers: incremental (a character split across tokens
@@ -4160,11 +4248,26 @@ class Service:
                 smp = self._resumed_sampling(sampling, produced)
                 continue
             if act is not None:                         # a loop: what is kept, then on from there - or the end
-                del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
+                keep_to = len(produced) - act.drop
+                if act.drop > 0 and keep_to >= sent:
+                    del produced[keep_to:]              # entire repeat was still held back: drop cleanly
+                else:
+                    # Part of the repeat was already streamed (period > HOLD_MAX) or drop=0 (code/tool):
+                    # flush the held tail cleanly instead of shearing the line/block mid-token.
+                    while sent < len(produced):
+                        sent += 1
+                        yield produced[sent - 1]
+                    act = act._replace(drop=0)
                 if act.kind == loop_guard.CLOSE_THINKING:
-                    produced.extend(guard.close_tokens[:max_new - len(produced)])
+                    close_toks = guard.close_tokens[:max_new - len(produced)]
+                    produced.extend(close_toks)
+                    for ct in close_toks:
+                        sent += 1
+                        yield ct
                     if ink_budget is not None:
                         ink_budget.active = False
+                    soft_text = None
+                    hard_budget = None
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
@@ -4348,6 +4451,22 @@ class Service:
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too)
                 requested_budget = (sampling or {}).get("thinking_budget")
                 think_budget = self.think_budget if requested_budget is None else requested_budget
+                if requested_budget is None and think_budget > 0 and getattr(self.template, "qwen4", False):
+                    req_eff = (sampling or {}).get("reasoning_effort")
+                    if not req_eff and isinstance((sampling or {}).get("reasoning"), dict):
+                        req_eff = sampling["reasoning"].get("effort")
+                    if not req_eff and isinstance((sampling or {}).get("chat_template_kwargs"), dict):
+                        req_eff = sampling["chat_template_kwargs"].get("reasoning_effort")
+                    if isinstance(req_eff, str):
+                        eff = req_eff.strip().lower()
+                        if eff == "low":
+                            cap = int(os.environ.get("TINTERO_THINK_BUDGET_LOW", "4096") or 0)
+                            if cap > 0:
+                                think_budget = min(think_budget, cap)
+                        elif eff == "high":
+                            cap = int(os.environ.get("TINTERO_THINK_BUDGET_HIGH", "16384") or 0)
+                            if cap > 0:
+                                think_budget = min(think_budget, cap)
                 ink_budget = None
                 if self.native_inkling_guard and (not thinking or think_budget > 0):
                     # Disabling reasoning takes precedence over any token allowance.
@@ -4385,7 +4504,8 @@ class Service:
                             guard = loop_guard.InklingGuard(self.inkling_marks, prompt[-1] if prompt else None)
                         else:
                             guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
-                                                             piece=self._guard_piece())
+                                                             piece=self._guard_piece(),
+                                                             think_only=(guard_on == "think"))
                     guards[:] = [guard] if guard is not None else []
                     yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget)
                 def segments():
@@ -5781,6 +5901,15 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
+                if path == "/models/trim":
+                    try:
+                        req = json.loads(self._body() or b"{}")
+                        keep_mib = req.get("keep_mib") if isinstance(req, dict) else None
+                    except ValueError:
+                        keep_mib = None
+                    state, freed_mib, resident_mib = svc.trim_ram(keep_mib=keep_mib)
+                    self._json(200, {"status": state, "freed_mib": freed_mib, "resident_mib": resident_mib})
+                    return
                 if path.startswith("/v1/responses/") and path.endswith("/cancel"):
                     self._response_cancel(path)
                     return
@@ -6830,9 +6959,11 @@ def main(argv=None) -> int:
         print("[tintero] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
     if lora_directory:
         svc.live_lora = LiveLora(svc, lora_directory)
-    svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
+    svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 / think / 1)
     if not svc.loop_guard:
         print("[tintero] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+    elif svc.loop_guard == "think":
+        print("[tintero] loop guard: thinking only (closes stuck thinking loops; answers untouched)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))

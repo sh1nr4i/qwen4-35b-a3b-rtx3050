@@ -416,7 +416,7 @@ class LiteralMemo:
     lookup a string instead of every literal searched in every string - a pure function of the text and the tags, the
     same result.  Two generations, cap characters a generation; the old one goes when the new one is full."""
 
-    def __init__(self, tags: dict[str, str], cap: int = 48_000_000):
+    def __init__(self, tags: dict[str, str], cap: int = 8_000_000):
         self.tags, self.own = tags, {t: v for t, v in tags.items() if t not in CALL_TAGS}
         self.cap, self.chars = cap, 0
         self.new, self.old = ({}, {}), ({}, {})

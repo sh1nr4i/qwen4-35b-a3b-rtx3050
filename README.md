@@ -82,7 +82,7 @@ Uses `hf` CLI when available, or automatically falls back to multi-connection `a
 Server endpoints on `http://127.0.0.1:8080`:
 - **OpenAI API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`
 - **Anthropic API**: `/v1/messages`
-- **Model & Vision Management**: `GET /health`, `GET /models/vision`, `POST /models/vision/on`, `POST /models/vision/off`, `POST /models/load`, `POST /models/unload`
+- **Model & Vision Management**: `GET /health`, `GET /models/vision`, `POST /models/vision/on`, `POST /models/vision/off`, `POST /models/trim`, `POST /models/load`, `POST /models/unload`
 
 ---
 
@@ -98,7 +98,14 @@ Server endpoints on `http://127.0.0.1:8080`:
 | `THINKING_BUDGET` | `32768` | Max thinking tokens before auto-closing `</think>` (`0` = unlimited) |
 | `VISION` | `auto` | `auto`, `1` (force on), `0` (text-only) |
 | `VISION_GPU` | `ondemand` | `ondemand` (elastic GPU VMM, 0 MiB idle), `gpu`, or `cpu` |
-| `TINTERO_QWEN4_HOST_CACHE_MIB` | `9216` (`Q4_K_M`) / `6144` (`Q3_K_M`) | Pinned host-RAM expert cache size |
+| `TINTERO_QWEN4_HOST_CACHE_MIB` | `9216` (`Q4_K_M`) / `6144` (`Q3_K_M`) | Max host-RAM expert cache ceiling |
+| `TINTERO_QWEN4_HOST_ELASTIC` | `1` | On-demand CUDA-pinned slabs (`0 MiB` at boot, zero-copy DMA, `cudaHostUnregister` + `MADV_DONTNEED` shrink; `0` = static upfront `cudaHostAlloc`) |
+| `TINTERO_QWEN4_RAM_HEADROOM_MIB` | `2560` | Minimum OS `MemAvailable` floor always kept free for other apps (prevents swap/OOM while letting the expert pool reach full `9 GiB` speed whenever RAM is available) |
+| `TINTERO_QWEN4_IDLE_TRIM_S` | `300` | Seconds of inactivity before compacting hot experts and freeing cold slabs to OS (`0` = off) |
+| `TINTERO_QWEN4_IDLE_KEEP_MIB` | `3072` | Hot expert core retained in RAM after idle trim |
+| `TINTERO_LOOP_GUARD` | `0` | Server-side repetition loop guard (`0` = off so structured/repeating row blocks are never cut; `1` = on) |
+| `TINTERO_QWEN4_COLD_KEEP_TOP` | `1` | Protect the top-K highest-weight experts per token from cold pruning (prevents multilingual/long-form degradation) |
+| `PRESENCE_PENALTY` | `0` | Optional presence penalty override (`0` keeps GPU `HEAD_PROXY` top-20 fast path enabled) |
 | `TINTERO_QWEN4_PREFIX_PARK_MIB` | `2048` | Lazy host-RAM budget for parked conversations & system anchors |
 | `TINTERO_QWEN4_ANCHOR_DISK_MAX` | `6` | Max persistent SSD system-prompt anchor files (`0` = RAM only) |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | `32768` | Single-window prefill batch size (uses pinned host residual when `> VRAM`) |

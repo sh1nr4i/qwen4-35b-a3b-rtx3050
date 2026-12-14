@@ -90,6 +90,7 @@ inline int lora_target_dims(std::string_view name, int64_t blocks) {
         return 0;
     const auto tensor = name.substr(dot + 1);
     for (const auto* target : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                               "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight",
                                "ssm_out.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
         if (tensor == target) return 2;
     }

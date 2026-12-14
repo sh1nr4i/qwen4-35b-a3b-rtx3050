@@ -46,24 +46,27 @@ import functools
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, deque
 from typing import Callable, NamedTuple
 
 P_MIN = 8               # the shortest block: shorter loops (one token, "0, 0, 0") repeat a multiple of it in 8..15
 P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan written again (Maya-S thought a ~1,170-
                         # token plan four times); answers without a loop hold back and cost the same as with 400
 SHORT_BELOW = 32        # blocks under this many tokens must repeat REPS_SHORT times, longer ones REPS_LONG times
-REPS_SHORT = 4
-REPS_LONG = 3
-MIN_SPAN = 96           # ... and the copies together cover this many tokens at least
-REPS_SHORT_THINK = 5    # in the thinking: more copies (a model re-drafting its plan is not looping)
-REPS_LONG_THINK = 4
-MIN_SPAN_THINK = 192
-HOLD_MAX = 64           # the most the stream holds back (~1-3 s): a copied block streams on; past this tail, a
-                        # loop's repeats are already on screen and only the ones not sent yet are dropped
+REPS_SHORT = 5
+REPS_LONG = 4           # 4 exact copies in prose (3 copies frequently occur in legit structured rows/templates)
+MIN_SPAN = 128          # ... and the copies together cover this many tokens at least
+REPS_SHORT_THINK = 6    # in the thinking: more copies (a model re-drafting its plan is not looping)
+REPS_LONG_THINK = 5
+MIN_SPAN_THINK = 256
+REPS_STRUCTURAL = 6     # inside code fences or structural/row-marker/table/ASCII blocks, require 6 exact copies
+MIN_SPAN_STRUCTURAL = 384
+HOLD_MIN = 16           # don't hold tokens back on brief coincidental overlaps (keeps streaming smooth)
+HOLD_MAX = 48           # the most the stream holds back (~1 s): a copied block streams on; past this tail, a
+                        # loop's repeats are already on screen so we avoid shearing lines mid-block
 THINK_PENALTIES = 2     # loops in the thinking broken by the penalty before the guard closes the thinking
 STOP_AFTER = 4          # loops in all after which the answer ends (in the answer; the thinking is closed first)
-LOOP_PENALTY = 1.15     # the temporary repetition penalty after the first loop
+LOOP_PENALTY = 1.12     # the temporary repetition penalty after the first loop (gentler so formatting survives)
 PENALTY_MIN_N = 128     # its window (penalty_last_n): 2 x the period, at least this
 PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
@@ -90,7 +93,8 @@ class Action(NamedTuple):
     at: int             # the tokens written when it was seen (before the drop)
 
     def describe(self) -> str:
-        what = {PENALTY: "repeats dropped, a short repetition penalty", CLOSE_THINKING: "thinking closed",
+        what = {PENALTY: ("repeats dropped, a short repetition penalty" if self.drop > 0 else "a short repetition penalty"),
+                CLOSE_THINKING: "thinking closed",
                 STOP: "answer ended"}[self.kind]
         return (f"a {self.period}-token block {self.copies:.0f} times in the {self.where} at token {self.at:,}: "
                 f"{what}")
@@ -166,11 +170,13 @@ class LoopGuard:
     yet, close the thinking (append `think_end`), or end; then resume() with what is kept and sampling() for each
     engine call after it."""
 
-    def __init__(self, think_end: int | None = None, in_think: bool = False, detector: LoopDetector | None = None):
+    def __init__(self, think_end: int | None = None, in_think: bool = False, detector: LoopDetector | None = None,
+                 think_only: bool = False):
         self.det = detector or LoopDetector()
         self.think_end = think_end
         self.close_tokens = (think_end,) if think_end is not None else ()
         self.in_think = bool(in_think) and think_end is not None
+        self.think_only = bool(think_only)
         self.hits = {"thinking": 0, "answer": 0}
         self.events: list[Action] = []
         self.until = 0                          # the tokens written up to which the temporary penalty applies
@@ -180,11 +186,16 @@ class LoopGuard:
     def hold(self) -> int:
         """The tail held back now: what could still be a loop's repeats, never more than HOLD_MAX tokens (a whole
         copied block held until it ends was a long silence, then a burst)."""
-        return min(self.det.hold, HOLD_MAX)
+        if self.think_only and not self.in_think:
+            return 0
+        h = self.det.hold
+        return 0 if h < HOLD_MIN else min(h, HOLD_MAX)
 
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.in_think and t == self.think_end:
             self.in_think = False
+        if self.think_only and not self.in_think:
+            return None
         loop = self.det.push(t, self.in_think)
         if loop is None:
             return None
@@ -200,13 +211,17 @@ class LoopGuard:
 
     def resume(self, kept: list[int], act: Action) -> None:
         """After the repeats were dropped (and the thinking closed): check on from what is kept, with the temporary
-        penalty for the next 2 x period + PENALTY_EXTRA tokens."""
+        penalty for the next 2 x period + PENALTY_EXTRA tokens (not applied after CLOSE_THINKING so the answer/tool
+        call keeps full HEAD_PROXY speed and clean JSON/prose formatting)."""
         if act.kind == CLOSE_THINKING:
             self.in_think = False
         self.det.reset(kept)
-        if act.kind != STOP:
+        if act.kind == PENALTY:
             self.window = penalty_window(act.period)
             self.until = len(kept) + 2 * act.period + PENALTY_EXTRA
+        else:
+            self.window = 0
+            self.until = 0
 
     def thinking_closed(self, kept: list[int]) -> None:
         """The server closed the thinking itself (its budget, at a sentence's end: `kept` ends with think_end): check on
@@ -242,29 +257,170 @@ class LoopGuard:
 # penalty, once a call.  Outside tool calls nothing changes.
 _TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
 _TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_FENCE_RE = re.compile(r"(?:^|\n)[ \t]{0,3}(`{3,}|~{3,})")
+_ROW_MARKER_RE = re.compile(
+    r"^[ \t]*(?:[-*+|>#]|//|/\*|<!--|<\w|\d+[.)]\s|\[[ xX]\]|[─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬])"
+)
+_SEPARATOR_RE = re.compile(r"(?:[-=*_~.#─═│║+]{4,}|(?:\|[^|\n]*){3,})")
 _TAIL = 48              # the text kept to find a marker split across tokens
 
 
+def is_structural_block(text: str) -> bool:
+    """True when a repeated block looks like structured formatting (table/list/row markers, ASCII borders,
+    separators, matrices, or code/markup grids) rather than stuck natural-language prose."""
+    if not text or not text.strip():
+        return True
+    non_ws = [c for c in text if not c.isspace()]
+    if not non_ws:
+        return True
+    alpha = sum(1 for c in non_ws if c.isalpha())
+    if alpha / len(non_ws) < 0.45:
+        return True
+    if _SEPARATOR_RE.search(text):
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if lines and sum(1 for ln in lines if _ROW_MARKER_RE.match(ln) or _SEPARATOR_RE.search(ln)) * 2 >= len(lines):
+            return True
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 3 and sum(1 for ln in lines if _ROW_MARKER_RE.match(ln)) * 3 >= len(lines) * 2:
+        return True
+    return False
+
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+_THINK_FUZZY_WINDOW = 24      # rolling window of non-empty thinking lines
+_THINK_FUZZY_RECENT = 12      # inspect the latest 12 non-empty thinking lines
+_THINK_FUZZY_MIN_DUP = 9      # >= 9 of the last 12 lines (75%) near-repeat earlier lines in the window
+_THINK_FUZZY_MAX_NEW_WORDS = 10 # stuck loops stop introducing new words (checklists/pages keep adding new items)
+_THINK_FUZZY_MAX_UNIQ_RATIO = 0.45
+_THINK_FUZZY_MIN_TOKENS = 180 # never fire on short opening thought blocks
+_THINK_FUZZY_JACCARD = 0.45   # word-set Jaccard threshold for >= 3-word lines
+
+
+def _think_lines_similar(a: tuple[str, frozenset[str]], b: tuple[str, frozenset[str]]) -> bool:
+    if a[0] == b[0]:
+        return True
+    wa, wb = a[1], b[1]
+    if len(wa) < 3 or len(wb) < 3:
+        return False
+    inter = len(wa & wb)
+    union = len(wa | wb)
+    if union > 0 and (inter / union) >= _THINK_FUZZY_JACCARD:
+        return True
+    shorter = min(len(wa), len(wb))
+    return shorter >= 4 and (inter / shorter) >= 0.70
+
+
 class ToolSafeGuard(LoopGuard):
-    """LoopGuard that leaves tool calls alone.  `piece(id)` is the id's text (a server Detokenizer's push): without
-    it this is the plain LoopGuard."""
+    """LoopGuard that leaves tool calls alone, raises the bar for fenced code / structural row blocks,
+    and detects paraphrased deliberation-paralysis loops inside <think> to close thinking cleanly.
+    `piece(id)` is the id's text (a server Detokenizer's push): without it this is the plain LoopGuard."""
 
     def __init__(self, think_end: int | None = None, in_think: bool = False, detector: LoopDetector | None = None,
-                 piece: Callable[[int], str] | None = None):
-        super().__init__(think_end, in_think, detector)
+                 piece: Callable[[int], str] | None = None, think_only: bool = False):
+        super().__init__(think_end, in_think, detector, think_only=think_only)
         self.piece = piece
         self.in_tool = False
+        self.in_fence = False
+        self.fence_char = ""
+        self.fence_len = 0
         self.tool_penalised = False             # (the penalty went to this call's loop already)
         self.call_n = 0                         # the tokens written in the tool call now
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
         self.tail = ""
+        self._line_buf = ""
+        self._recent: deque[str] = deque(maxlen=self.det.p_max)
+        self._think_line_buf = ""
+        self._think_lines: deque[tuple[str, frozenset[str]]] = deque(maxlen=_THINK_FUZZY_WINDOW)
+        self._think_tokens = 0
 
-    def _follow(self, t: int) -> bool:
-        """Read token t's text for the markers; True when it is in a tool call (or ends one)."""
+    def _reset_think_fuzzy(self) -> None:
+        self._think_line_buf = ""
+        self._think_lines.clear()
+        self._think_tokens = 0
+
+    def _check_think_deliberation(self, piece_text: str, written: int | None) -> Action | None:
+        """Detect paraphrased deliberation-paralysis loops inside <think> (e.g. 'Writing the calls now' /
+        'Actually let me reconsider...' cycling repeatedly without ever emitting </think>) and close thinking."""
+        if not self.in_think or self.think_end is None or self.in_fence:
+            return None
+        self._think_tokens += 1
+        if not piece_text:
+            return None
+        buf = self._think_line_buf + piece_text
+        if "\n" not in buf:
+            self._think_line_buf = buf[-512:]
+            return None
+        parts = buf.split("\n")
+        self._think_line_buf = parts[-1][-512:]
+        added = False
+        for raw_line in parts[:-1]:
+            words = _WORD_RE.findall(raw_line.lower())
+            if len(words) < 2:
+                continue
+            self._think_lines.append((" ".join(words), frozenset(words)))
+            added = True
+        if not added or self._think_tokens < _THINK_FUZZY_MIN_TOKENS or len(self._think_lines) < _THINK_FUZZY_RECENT + 4:
+            return None
+        hist = list(self._think_lines)
+        start = len(hist) - _THINK_FUZZY_RECENT
+        prev = hist[:start]
+        recent = hist[start:]
+        dup = 0
+        for idx in range(start, len(hist)):
+            cur = hist[idx]
+            if any(_think_lines_similar(cur, hist[j]) for j in range(idx)):
+                dup += 1
+        if dup < _THINK_FUZZY_MIN_DUP:
+            return None
+        prev_vocab: set[str] = set()
+        for _, ws in prev:
+            prev_vocab.update(ws)
+        recent_vocab: set[str] = set()
+        total_w = 0
+        for norm, ws in recent:
+            recent_vocab.update(ws)
+            total_w += len(norm.split())
+        new_words = len(recent_vocab - prev_vocab)
+        uniq_ratio = len(recent_vocab) / max(1, total_w)
+        if new_words > _THINK_FUZZY_MAX_NEW_WORDS or uniq_ratio > _THINK_FUZZY_MAX_UNIQ_RATIO:
+            return None
+        span = max(16, self._think_tokens)
+        self._reset_think_fuzzy()
+        self.hits["thinking"] += 1
+        act = Action(CLOSE_THINKING, span, float(dup), 0, "thinking", written if written is not None else 0)
+        self.events.append(act)
+        return act
+
+    @property
+    def hold(self) -> int:
+        if self.in_tool or self.in_fence:
+            return 0
+        return super().hold
+
+    def _update_fence(self, text: str) -> None:
+        if not text:
+            return
+        buf = self._line_buf + text
+        lines = buf.split("\n")
+        for line in lines[:-1]:
+            m = _FENCE_RE.match(line)
+            if m:
+                mark = m.group(1)
+                if not self.in_fence:
+                    self.in_fence, self.fence_char, self.fence_len = True, mark[0], len(mark)
+                elif mark[0] == self.fence_char and len(mark) >= self.fence_len and not line[m.end():].strip():
+                    self.in_fence, self.fence_char, self.fence_len = False, "", 0
+        self._line_buf = lines[-1][-64:]
+
+    def _follow(self, t: int) -> tuple[bool, str]:
+        """Read token t's text for tool-call & code-fence markers; returns (in_tool_or_ending, piece_text)."""
         if self.piece is None:
-            return False
+            return False, ""
         was = self.in_tool
-        buf = self.tail + (self.piece(t) or "")
+        piece_text = self.piece(t) or ""
+        self._recent.append(piece_text)
+        self._update_fence(piece_text)
+        buf = self.tail + piece_text
         while True:
             m = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
             if m is None:
@@ -274,27 +430,51 @@ class ToolSafeGuard(LoopGuard):
                 self.tool_penalised, self.call_n = False, 0
             buf = buf[m.end():]
         self.tail = buf[-_TAIL:]
-        return was or self.in_tool
+        return (was or self.in_tool), piece_text
 
     def push(self, t: int, written: int | None = None) -> Action | None:
-        inside = self._follow(t)
+        if self.think_only and not self.in_think:
+            return None
+        inside, piece_text = self._follow(t)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
         act = super().push(t, written)
-        if act is None or (not inside and self.since_tool >= act.drop):
-            return act                          # (no loop, or one wholly outside the tool calls: as ever)
-        self.events.pop()                       # a loop that touches a tool call: not counted, nothing dropped
-        self.hits[act.where] -= 1
-        if not self.in_tool or self.tool_penalised or self.call_n < act.period + act.drop:
-            return None                         # (a loop of whole calls, or one this call began with: nothing)
-        self.tool_penalised = True              # (inside one call's text: only the penalty, the tokens stay)
-        act = act._replace(kind=PENALTY, drop=0, where="tool call")
-        self.events.append(act)
+        if act is None:
+            return self._check_think_deliberation(piece_text, written)
+        if inside or self.since_tool < act.drop:
+            self.events.pop()                   # a loop that touches a tool call: not counted, nothing dropped
+            self.hits[act.where] -= 1
+            if not self.in_tool or self.tool_penalised or self.call_n < act.period + act.drop:
+                return None                     # (a loop of whole calls, or one this call began with: nothing)
+            self.tool_penalised = True          # (inside one call's text: only the penalty, the tokens stay)
+            act = act._replace(kind=PENALTY, drop=0, where="tool call")
+            self.events.append(act)
+            return act
+        # Structured blocks (fenced code, tables, ASCII borders, row markers) legitimately repeat 3-5 times;
+        # require REPS_STRUCTURAL copies and MIN_SPAN_STRUCTURAL span before intervening, and never slice mid-fence.
+        if self.piece is not None and not self.in_think:
+            block_text = "".join(list(self._recent)[-act.period:])
+            if self.in_fence or is_structural_block(block_text):
+                if act.copies < REPS_STRUCTURAL or (act.period + act.drop) < MIN_SPAN_STRUCTURAL:
+                    self.events.pop()
+                    self.hits[act.where] -= 1
+                    return None
+                if self.in_fence and act.drop > 0:
+                    act = act._replace(drop=0)
+                    self.events[-1] = act
         return act
 
     def resume(self, kept: list[int], act: Action) -> None:
         self.since_tool = max(0, self.since_tool - act.drop)
+        if act.drop > 0:
+            for _ in range(min(act.drop, len(self._recent))):
+                self._recent.pop()
+        self._reset_think_fuzzy()
         super().resume(kept, act)
+
+    def thinking_closed(self, kept: list[int]) -> None:
+        self._reset_think_fuzzy()
+        super().thinking_closed(kept)
 
 
 class InklingGuard(ToolSafeGuard):
@@ -333,14 +513,14 @@ class InklingGuard(ToolSafeGuard):
         self.empty_span = 0
         super().resume(kept, act)
 
-    def _follow(self, t: int) -> bool:
+    def _follow(self, t: int) -> tuple[bool, str]:
         inside = self.in_tool
         if t in self.markers:
             self.in_think = t == self.think
             self.in_tool = t == self.call
             if self.in_tool:
                 self.tool_penalised, self.call_n = False, 0
-        return inside or self.in_tool
+        return (inside or self.in_tool), ""
 
 
 # ------------------------------------------------------------------------------------------------ across turns

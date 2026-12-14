@@ -80,6 +80,8 @@ public:
     void set_image_prompt(VisionPrompt prompt);
     size_t release_vram_for_helper(size_t target_free_bytes);
     size_t reclaim_vram_after_helper();
+    size_t trim_host_ram(size_t keep_bytes);
+    size_t host_ram_resident_bytes() const;
     Vec step(int token, bool logits = true, CandidateRows* top20 = nullptr);
     Vec prefill_chunk(const int* tokens, int count, bool logits = true, int checkpoint_at = -1, CandidateRows* top20 = nullptr, bool skip_dflash = false, const std::function<void(int)>& on_progress = nullptr);
     Vec prefill(const std::vector<int>& tokens, bool logits = true);

@@ -12,6 +12,8 @@
 # CLI switches (combinable with any profile):
 #   --text-only | -t       : Disable vision encoder (pure text-only mode, faster boot)
 #   --vision    | -v       : Enable on-demand GPU vision encoder (default)
+#   --lora <path[:scale]>  : Attach a GGUF LoRA file or PEFT safetensors directory (repeatable)
+#   --no-lora              : Disable default installed LoRA adapter (run base model only)
 # Optional thinking & vision env overrides:
 #   REASONING_EFFORT=off|low|high|xhigh|auto
 #   THINKING_BUDGET=32768 (0 disables budget)
@@ -41,6 +43,9 @@ VISION_THREADS="${VISION_THREADS:-$(nproc 2>/dev/null || echo 8)}"
 VISION_MAX_TOKENS="${VISION_MAX_TOKENS:-1024}"
 VISION_CACHE_DIR="${VISION_CACHE_DIR:-$QWEN4_ROOT/vision-cache}"
 VISION_CACHE_MIB="${VISION_CACHE_MIB:-512}"
+LORA="${LORA:-auto}"
+DEFAULT_LORA="$QWEN4_ROOT/loras/qwen4-cyber-lora.gguf"
+LORA_SPECS=()
 DF2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
 LOCAL_Q3KM="$MODELS/Cyber-Q3_K_M/Qwen4-35B-A3B-Cyber-Q3_K_M.gguf"
 LOCAL_Q4KM="$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
@@ -51,10 +56,12 @@ else
   DEFAULT_PROFILE="q4km-dflash2"
 fi
 PROFILE_ARG=""
-for arg in "$@"; do
+while [ "$#" -gt 0 ]; do
+  arg="$1"
+  shift
   case "$arg" in
     -h|--help)
-      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     --text-only|-t|text-only|text)
@@ -63,11 +70,28 @@ for arg in "$@"; do
     --vision|-v|vision)
       VISION="1"
       ;;
+    --no-lora)
+      LORA="0"
+      LORA_SPECS=()
+      ;;
+    --lora)
+      if [ "$#" -lt 1 ]; then
+        echo "ERROR: --lora requires a path (optionally with :scale)" >&2
+        exit 1
+      fi
+      LORA="explicit"
+      LORA_SPECS+=( "$1" )
+      shift
+      ;;
+    --lora=*)
+      LORA="explicit"
+      LORA_SPECS+=( "${arg#--lora=}" )
+      ;;
     *)
       if [ -z "$PROFILE_ARG" ]; then
         PROFILE_ARG="$arg"
       else
-        echo "Unknown argument: $arg (supported flags: --text-only, --vision, --help)" >&2
+        echo "Unknown argument: $arg (supported flags: --text-only, --vision, --lora, --no-lora, --help)" >&2
         exit 1
       fi
       ;;
@@ -95,16 +119,19 @@ case "$PROFILE" in
       M=${USER_MODEL:-$DEFAULT_Q4KM}
     fi
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
+    # Top-2 weight-protected cold pruning: keeps full 40-55+ tok/s speed of CAP=4/MID=3 while
+    # guaranteeing the top-2 highest-weight experts of every token are NEVER dropped on VRAM miss.
     export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-4}
     export TINTERO_QWEN4_COLD_MID_CAP=${TINTERO_QWEN4_COLD_MID_CAP:-3}
     export TINTERO_QWEN4_COLD_MID_START=${TINTERO_QWEN4_COLD_MID_START:-6}
     export TINTERO_QWEN4_COLD_MID_END=${TINTERO_QWEN4_COLD_MID_END:-34}
+    export TINTERO_QWEN4_COLD_KEEP_TOP=${TINTERO_QWEN4_COLD_KEEP_TOP:-1}
     export TINTERO_QWEN4_KV_GPU_LAYERS=${TINTERO_QWEN4_KV_GPU_LAYERS:-0}
     export TINTERO_QWEN4_CPU_MOE=${TINTERO_QWEN4_CPU_MOE:-1}
     export TINTERO_QWEN4_CPU_SPLIT_PCT=${TINTERO_QWEN4_CPU_SPLIT_PCT:-75}
     export TINTERO_QWEN4_CPU_DISK_SPLIT_PCT=${TINTERO_QWEN4_CPU_DISK_SPLIT_PCT:-85}
     export TINTERO_QWEN4_HEAD_PROXY=${TINTERO_QWEN4_HEAD_PROXY:-1}
-    export TINTERO_QWEN4_HEAD_PROXY_BITS=${TINTERO_QWEN4_HEAD_PROXY_BITS:-2}
+    export TINTERO_QWEN4_HEAD_PROXY_BITS=${TINTERO_QWEN4_HEAD_PROXY_BITS:-1}
     export TINTERO_QWEN4_HEAD_PROXY_K=${TINTERO_QWEN4_HEAD_PROXY_K:-1024}
     export TINTERO_QWEN4_BYPASS_VERIFY=${TINTERO_QWEN4_BYPASS_VERIFY:-1}
     ;;
@@ -117,6 +144,8 @@ case "$PROFILE" in
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
     export TINTERO_QWEN4_COLD_CAP=0
     export TINTERO_QWEN4_COLD_MID_CAP=0
+    export TINTERO_QWEN4_COLD_MIN=0
+    export TINTERO_QWEN4_COLD_MASS=0
     export TINTERO_QWEN4_KV_GPU_LAYERS=${TINTERO_QWEN4_KV_GPU_LAYERS:-0}
     export TINTERO_QWEN4_CPU_MOE=${TINTERO_QWEN4_CPU_MOE:-1}
     export TINTERO_QWEN4_CPU_SPLIT_PCT=${TINTERO_QWEN4_CPU_SPLIT_PCT:-75}
@@ -131,6 +160,9 @@ case "$PROFILE" in
     DRAFT_ARGS=()
     export TINTERO_QWEN4_MTP=0
     export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-0}
+    export TINTERO_QWEN4_COLD_MID_CAP=${TINTERO_QWEN4_COLD_MID_CAP:-0}
+    export TINTERO_QWEN4_COLD_MIN=${TINTERO_QWEN4_COLD_MIN:-0}
+    export TINTERO_QWEN4_COLD_MASS=${TINTERO_QWEN4_COLD_MASS:-0}
     ;;
   iq4xs-dflash2)
     M=${USER_MODEL:-$MODELS/Cyber-IQ4_XS/Qwen4-35B-A3B-Cyber-IQ4_XS.gguf}
@@ -139,12 +171,13 @@ case "$PROFILE" in
     export TINTERO_QWEN4_COLD_MID_CAP=${TINTERO_QWEN4_COLD_MID_CAP:-3}
     export TINTERO_QWEN4_COLD_MID_START=${TINTERO_QWEN4_COLD_MID_START:-6}
     export TINTERO_QWEN4_COLD_MID_END=${TINTERO_QWEN4_COLD_MID_END:-34}
+    export TINTERO_QWEN4_COLD_KEEP_TOP=${TINTERO_QWEN4_COLD_KEEP_TOP:-1}
     export TINTERO_QWEN4_KV_GPU_LAYERS=${TINTERO_QWEN4_KV_GPU_LAYERS:-0}
     export TINTERO_QWEN4_CPU_MOE=${TINTERO_QWEN4_CPU_MOE:-1}
     export TINTERO_QWEN4_CPU_SPLIT_PCT=${TINTERO_QWEN4_CPU_SPLIT_PCT:-75}
     export TINTERO_QWEN4_CPU_DISK_SPLIT_PCT=${TINTERO_QWEN4_CPU_DISK_SPLIT_PCT:-85}
     export TINTERO_QWEN4_HEAD_PROXY=${TINTERO_QWEN4_HEAD_PROXY:-1}
-    export TINTERO_QWEN4_HEAD_PROXY_BITS=${TINTERO_QWEN4_HEAD_PROXY_BITS:-2}
+    export TINTERO_QWEN4_HEAD_PROXY_BITS=${TINTERO_QWEN4_HEAD_PROXY_BITS:-1}
     export TINTERO_QWEN4_HEAD_PROXY_K=${TINTERO_QWEN4_HEAD_PROXY_K:-1024}
     export TINTERO_QWEN4_BYPASS_VERIFY=${TINTERO_QWEN4_BYPASS_VERIFY:-1}
     ;;
@@ -169,6 +202,42 @@ if [ "${#DRAFT_ARGS[@]}" -gt 0 ] && [ ! -f "$DF2_MODEL" ]; then
   exit 1
 fi
 
+# Resolve LoRA adapters (supports GGUF files and auto-converts PEFT safetensors directories).
+LORA_ARGS=()
+if [ "$LORA" = "auto" ]; then
+  if [ -f "$DEFAULT_LORA" ]; then
+    LORA_SPECS=( "$DEFAULT_LORA" )
+  fi
+elif [ "$LORA" != "0" ] && [ "$LORA" != "off" ] && [ "$LORA" != "false" ] && [ "$LORA" != "none" ] && [ "$LORA" != "explicit" ] && [ -n "$LORA" ]; then
+  LORA_SPECS=( "$LORA" )
+fi
+for raw_spec in "${LORA_SPECS[@]}"; do
+  lpath="$raw_spec"
+  lscale=""
+  if [ ! -e "$lpath" ] && [[ "$raw_spec" == *:* ]]; then
+    cand_path="${raw_spec%:*}"
+    cand_scale="${raw_spec##*:}"
+    if [ -e "$cand_path" ]; then
+      lpath="$cand_path"
+      lscale=":$cand_scale"
+    fi
+  fi
+  if [ -d "$lpath" ] && [ -f "$lpath/adapter_model.safetensors" ]; then
+    lbase="$(basename "$lpath")"
+    lgguf="$QWEN4_ROOT/loras/${lbase}.gguf"
+    if [ ! -f "$lgguf" ] || [ "$lpath/adapter_model.safetensors" -nt "$lgguf" ]; then
+      python3 "$QWEN4_REPO/scripts/convert_lora_gguf.py" "$lpath" "$lgguf" --base-gguf "$M"
+    fi
+    lpath="$lgguf"
+  fi
+  if [ ! -f "$lpath" ]; then
+    echo "ERROR: LoRA adapter not found: $lpath" >&2
+    exit 1
+  fi
+  LORA_ARGS+=( --lora "${lpath}${lscale}" )
+  echo "[launch] LoRA active: ${lpath}${lscale}" >&2
+done
+
 # Tokenizer is loaded directly from the GGUF metadata (tokenizer_from_model: true).
 # Optional TOK=/path/to/tokenizer override is honored if explicitly provided.
 TOK_ARGS=()
@@ -178,11 +247,15 @@ fi
 
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 export TINTERO_QWEN4_KV=${TINTERO_QWEN4_KV:-q4_0}
-export TINTERO_QWEN4_VRAM_RESERVE_MIB=${TINTERO_QWEN4_VRAM_RESERVE_MIB:-480}
+export TINTERO_QWEN4_VRAM_RESERVE_MIB=${TINTERO_QWEN4_VRAM_RESERVE_MIB:-192}
 export TINTERO_QWEN4_ELASTIC=${TINTERO_QWEN4_ELASTIC:-1}
 export TINTERO_QWEN4_HIT_OVERLAP=${TINTERO_QWEN4_HIT_OVERLAP:-1}
 export TINTERO_QWEN4_COOP_TIER=${TINTERO_QWEN4_COOP_TIER:-1}
-# With on-demand vision (0 MiB idle RAM) + prefix park (768 MiB), 6 GiB host cache keeps 19 GiB systems pressure-free
+# Elastic pinned-slab host expert pool (0 MiB at boot, cudaHostRegister/Unregister + MADV_DONTNEED headroom governor + idle trim)
+export TINTERO_QWEN4_HOST_ELASTIC=${TINTERO_QWEN4_HOST_ELASTIC:-1}
+export TINTERO_QWEN4_RAM_HEADROOM_MIB=${TINTERO_QWEN4_RAM_HEADROOM_MIB:-2560}
+export TINTERO_QWEN4_IDLE_TRIM_S=${TINTERO_QWEN4_IDLE_TRIM_S:-300}
+export TINTERO_QWEN4_IDLE_KEEP_MIB=${TINTERO_QWEN4_IDLE_KEEP_MIB:-3072}
 if [[ "$PROFILE" == q3km-* ]]; then
   export TINTERO_QWEN4_HOST_CACHE_MIB=${TINTERO_QWEN4_HOST_CACHE_MIB:-6144}
 else
@@ -193,6 +266,7 @@ export TINTERO_QWEN4_HOST_EMBD=${TINTERO_QWEN4_HOST_EMBD:-1}
 export TINTERO_QWEN4_DENSE_OPT=${TINTERO_QWEN4_DENSE_OPT:-1}
 export TINTERO_QWEN4_KV_HOST=${TINTERO_QWEN4_KV_HOST:-1}
 export TINTERO_QWEN4_PREFILL_CHUNK=${TINTERO_QWEN4_PREFILL_CHUNK:-512}
+export TINTERO_QWEN4_MOE_CHUNK=${TINTERO_QWEN4_MOE_CHUNK:-4096}
 export TINTERO_QWEN4_PREFILL_WINDOW=${TINTERO_QWEN4_PREFILL_WINDOW:-32768}
 export TINTERO_QWEN4_PREFIX_PARK_MIB=${TINTERO_QWEN4_PREFIX_PARK_MIB:-2048}
 export TINTERO_QWEN4_ANCHOR_DIR=${TINTERO_QWEN4_ANCHOR_DIR:-$QWEN4_ROOT/prefix-cache}
@@ -203,6 +277,9 @@ export TINTERO_QWEN4_PROTECT_AHEAD=${TINTERO_QWEN4_PROTECT_AHEAD:-8}
 export TINTERO_QWEN4_PREFIX=${TINTERO_QWEN4_PREFIX:-1}
 export TINTERO_QWEN4_COST_DRAFT=${TINTERO_QWEN4_COST_DRAFT:-1}
 export TINTERO_QWEN4_COPY_DRAFT=${TINTERO_QWEN4_COPY_DRAFT:-1}
+# Loop guard: 'think' by default — closes stuck thinking/deliberation loops (including paraphrased
+# repetition inside <think>) while leaving answers, tables, code, and numbered rows 100% untouched.
+export TINTERO_LOOP_GUARD=${TINTERO_LOOP_GUARD:-think}
 export TINTERO_QWEN4_CUDA_SYNC=${TINTERO_QWEN4_CUDA_SYNC:-auto}
 export TINTERO_QWEN4_CPU_SPIN=${TINTERO_QWEN4_CPU_SPIN:-4000}
 export TINTERO_QWEN4_IO_THREADS=${TINTERO_QWEN4_IO_THREADS:-8}
@@ -213,7 +290,7 @@ if [ "${VISION_CACHE_MIB:-0}" -gt 0 ] 2>/dev/null; then
 fi
 
 CFG="/tmp/tintero_cfg_${PORT}.json"
-python3 - "$CFG" "$TINTERO_BIN" "$TINTERO_SRC" "$M" "$CTX" "$VISION" "$VISION_BIN" "$VISION_MMPROJ" "$VISION_GPU" "$VISION_THREADS" "$VISION_MAX_TOKENS" "$VISION_CACHE_DIR" "$VISION_CACHE_MIB" "$IDLE_UNLOAD_S" "${DRAFT_ARGS[@]}" <<'PY'
+python3 - "$CFG" "$TINTERO_BIN" "$TINTERO_SRC" "$M" "$CTX" "$VISION" "$VISION_BIN" "$VISION_MMPROJ" "$VISION_GPU" "$VISION_THREADS" "$VISION_MAX_TOKENS" "$VISION_CACHE_DIR" "$VISION_CACHE_MIB" "$IDLE_UNLOAD_S" "${DRAFT_ARGS[@]}" "${LORA_ARGS[@]}" <<'PY'
 import json, os, sys
 from pathlib import Path
 (cfg_path, exe, cwd, model, ctx, vision_mode, vision_bin, vision_mmproj,
@@ -233,6 +310,8 @@ except ValueError:
     idle_s = 0.0
 if idle_s > 0:
     cfg["idle_unload_s"] = idle_s
+if os.environ.get("ENGINE_LOG"):
+    cfg["log"] = os.environ["ENGINE_LOG"]
 vm = vision_mode.strip().lower()
 want_vision = (vm in ("1", "true", "on", "yes")) or (vm == "auto" and os.access(vision_bin, os.X_OK) and os.path.isfile(vision_mmproj))
 if want_vision:
@@ -265,6 +344,18 @@ if os.environ.get("REASONING_EFFORT"):
     cfg["reasoning_effort"] = os.environ["REASONING_EFFORT"]
 if os.environ.get("THINKING_BUDGET") is not None and os.environ.get("THINKING_BUDGET") != "":
     cfg["thinking_budget"] = int(os.environ["THINKING_BUDGET"])
+pp_raw = os.environ.get("PRESENCE_PENALTY", "0")
+try:
+    pp_val = float(pp_raw)
+except ValueError:
+    pp_val = 0.0
+if pp_val != 0.0:
+    cfg["sampling"] = {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "presence_penalty": pp_val,
+    }
 with open(cfg_path, "w") as f:
     json.dump(cfg, f, indent=2)
 PY
