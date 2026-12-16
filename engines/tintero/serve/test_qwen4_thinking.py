@@ -699,13 +699,18 @@ class Qwen4ServiceAndApiTests(unittest.TestCase):
             })
             self.assertEqual(st, 400)
 
-            # Unsupported Qwen4 reasoning_effort ('medium', 'minimal') returns HTTP 400
-            for bad in ("medium", "minimal"):
+            # 'medium' -> 'high', 'minimal'/'minimum' -> 'low' (OpenAI/Hermes compat); unknown efforts return HTTP 400
+            for ok_eff in ("medium", "minimal", "minimum"):
                 st, _ = post("/v1/chat/completions", {
                     "model": "Qwen4", "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning_effort": bad,
+                    "reasoning_effort": ok_eff,
                 })
-                self.assertEqual(st, 400, f"expected 400 for reasoning_effort={bad!r}")
+                self.assertEqual(st, 200, f"expected 200 for reasoning_effort={ok_eff!r}")
+            st, _ = post("/v1/chat/completions", {
+                "model": "Qwen4", "messages": [{"role": "user", "content": "Hi"}],
+                "reasoning_effort": "bogus",
+            })
+            self.assertEqual(st, 400, "expected 400 for reasoning_effort='bogus'")
 
             # Forced tool call with active reasoning_effort does NOT crash (tested end-to-end below)
         finally:
@@ -837,11 +842,16 @@ class Qwen4ServiceAndApiTests(unittest.TestCase):
         r_off = svc.with_shared({"messages": [{"role": "user", "content": "x"}], "enable_thinking": False}, "openai")
         self.assertNotIn("reasoning_effort", r_off)
 
-        # checked_config_effort rejects unsupported Qwen4 efforts
+        # checked_config_effort maps 'medium'->'high' and 'minimal'/'minimum'->'low', rejecting unknown efforts
+        med_cfg = checked_config_effort({"reasoning_effort": "medium"}, self.tpl, maya=True)
+        self.assertEqual(med_cfg["reasoning_effort"], "medium")
+        self.assertEqual(qwen4_effort_value("medium"), "high")
+        self.assertEqual(checked_config_effort({"reasoning_effort": "minimal"}, self.tpl, maya=True)["reasoning_effort"], "minimal")
+        self.assertEqual(qwen4_effort_value("minimal"), "low")
+        self.assertEqual(checked_config_effort({"reasoning_effort": "minimum"}, self.tpl, maya=True)["reasoning_effort"], "minimum")
+        self.assertEqual(qwen4_effort_value("minimum"), "low")
         with self.assertRaises(SystemExit):
-            checked_config_effort({"reasoning_effort": "medium"}, self.tpl, maya=True)
-        with self.assertRaises(SystemExit):
-            checked_config_effort({"reasoning_effort": "minimal"}, self.tpl, maya=True)
+            checked_config_effort({"reasoning_effort": "bogus"}, self.tpl, maya=True)
         ok_cfg = checked_config_effort({"reasoning_effort": "xhigh"}, self.tpl, maya=True)
         self.assertEqual(ok_cfg["reasoning_effort"], "xhigh")
 
@@ -1129,6 +1139,32 @@ class Qwen4ServiceAndApiTests(unittest.TestCase):
         collected2 = openai_collect(list(openai_chunks(svc2, {}, ids2, thinking2, tools2, max_new2, threading.Event())))
         self.assertEqual(collected2["choices"][0]["message"]["content"], "All good.")
         self.assertEqual(svc2.loop_guard_counts["thinking_closed"], 0)
+
+    def test_29_medium_effort_and_first_token_think_guard(self):
+        # 'medium' maps cleanly onto Qwen4 'high' and emits ban_first_token=248069 on the opening thinking segment.
+        req = {"messages": [{"role": "user", "content": "Search info"}], "reasoning_effort": "medium"}
+        msgs, tools, kw = openai_to_messages(req, keep_system=True)
+        seq = self.tok.encode("Planning web search.", parse_special=False) + [248069] + self._encode("Done.")
+        svc, eng = self._make_service([seq])
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 128)
+        self.assertTrue(thinking)
+        self.assertIn(b"Reasoning effort is set to high.", self.tok.decode(ids).encode("utf-8"))
+        collected = openai_collect(list(openai_chunks(svc, req, ids, thinking, tools, max_new, threading.Event())))
+        msg = collected["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "Planning web search.")
+        self.assertEqual(msg["content"], "Done.")
+        self.assertIn(248069, eng.calls[0]["sampling"].get("_ban_first_tokens", []))
+        self.assertIn("ban_first_token=248069", StrataEngine.sampling_keys(eng.calls[0]["sampling"], qwen4=True))
+
+        # 'minimal' and 'minimum' also map cleanly to Qwen4 'low' with thinking enabled
+        for low_alias in ("minimal", "minimum"):
+            msgs_l, tools_l, kw_l = openai_to_messages(
+                {"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": low_alias},
+                keep_system=True,
+            )
+            ids_l, thinking_l, _ = svc.prepare(msgs_l, tools_l, kw_l, 64)
+            self.assertTrue(thinking_l)
+            self.assertIn(b"Reasoning effort is set to low.", self.tok.decode(ids_l).encode("utf-8"))
 
 
 if __name__ == "__main__":

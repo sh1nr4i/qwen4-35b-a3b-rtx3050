@@ -111,7 +111,7 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     int limit = 0;
-    std::vector<int> prompt, stops, ban_tokens;
+    std::vector<int> prompt, stops, ban_tokens, ban_first_tokens;
     SampleCfg sampling;
     int64_t seed = -1;
     int logprobs = -1;
@@ -1092,11 +1092,15 @@ struct Session {
             pending_lp = oss.str();
         };
         auto apply_bans = [&](std::vector<std::pair<float, int>>& cands) {
-            if (req.ban_tokens.empty() || cands.size() <= 1) return;
+            const bool ban_first = out.empty() && !req.ban_first_tokens.empty();
+            if ((req.ban_tokens.empty() && !ban_first) || cands.size() <= 1) return;
             std::vector<std::pair<float, int>> filtered;
             filtered.reserve(cands.size());
             for (const auto& item : cands) {
-                if (std::find(req.ban_tokens.begin(), req.ban_tokens.end(), item.second) == req.ban_tokens.end()) {
+                const bool banned =
+                    std::find(req.ban_tokens.begin(), req.ban_tokens.end(), item.second) != req.ban_tokens.end() ||
+                    (ban_first && std::find(req.ban_first_tokens.begin(), req.ban_first_tokens.end(), item.second) != req.ban_first_tokens.end());
+                if (!banned) {
                     filtered.push_back(item);
                 }
             }
@@ -1581,6 +1585,7 @@ struct Session {
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "ban_token") req.ban_tokens.push_back(parse_int(value));
+            else if (key == "ban_first_token") req.ban_first_tokens.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
             else if (key == "logprobs") req.logprobs = std::clamp(parse_int(value), 0, 20);
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);

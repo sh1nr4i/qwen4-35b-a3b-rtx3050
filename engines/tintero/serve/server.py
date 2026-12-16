@@ -1246,6 +1246,9 @@ class StrataEngine:
         ban_tokens = sampling.get("_ban_tokens") if qwen4 else None
         if ban_tokens:
             think += "".join(f" ban_token={int(tok_id)}" for tok_id in ban_tokens if isinstance(tok_id, int) and tok_id >= 0)
+        ban_first = sampling.get("_ban_first_tokens") if qwen4 else None
+        if ban_first:
+            think += "".join(f" ban_first_token={int(tok_id)}" for tok_id in ban_first if isinstance(tok_id, int) and tok_id >= 0)
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune, tune_keys = sampling.get("strata_tune"), ""
         if isinstance(tune, dict):
@@ -4149,6 +4152,8 @@ class Service:
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+            if produced and "_ban_first_tokens" in (smp_call or {}):
+                smp_call = {k: v for k, v in smp_call.items() if k != "_ban_first_tokens"}
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, claimed = fair_slice_seconds(), None, False, False
@@ -4343,6 +4348,12 @@ class Service:
             if self.think_start_id not in existing_bans:
                 existing_bans.append(self.think_start_id)
             sampling = {**(sampling or {}), "_ban_tokens": existing_bans}
+        elif is_qwen4_tpl and thinking and not exclude_reasoning and self.think_end_id is not None:
+            # Prevent LoRA/tool-calling turns from immediately emitting </think> at token 0.
+            existing_first_bans = list((sampling or {}).get("_ban_first_tokens") or ())
+            if self.think_end_id not in existing_first_bans:
+                existing_first_bans.append(self.think_end_id)
+            sampling = {**(sampling or {}), "_ban_first_tokens": existing_first_bans}
 
         def new_parser(in_thinking=None):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
@@ -4459,11 +4470,11 @@ class Service:
                         req_eff = sampling["chat_template_kwargs"].get("reasoning_effort")
                     if isinstance(req_eff, str):
                         eff = req_eff.strip().lower()
-                        if eff == "low":
+                        if eff in ("low", "minimal", "minimum"):
                             cap = int(os.environ.get("TINTERO_THINK_BUDGET_LOW", "4096") or 0)
                             if cap > 0:
                                 think_budget = min(think_budget, cap)
-                        elif eff == "high":
+                        elif eff in ("medium", "high"):
                             cap = int(os.environ.get("TINTERO_THINK_BUDGET_HIGH", "16384") or 0)
                             if cap > 0:
                                 think_budget = min(think_budget, cap)
@@ -4507,7 +4518,10 @@ class Service:
                                                              piece=self._guard_piece(),
                                                              think_only=(guard_on == "think"))
                     guards[:] = [guard] if guard is not None else []
-                    yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget)
+                    seg_sampling = sampling
+                    if parser.state != "reasoning" and "_ban_first_tokens" in (seg_sampling or {}):
+                        seg_sampling = {k: v for k, v in seg_sampling.items() if k != "_ban_first_tokens"}
+                    yield from self._sliced(prompt, left, seg_sampling, cancel, emb, hold, stat, calls, guard, ink_budget)
                 def segments():
                     """After a blocked call (seg["next"]) the engine again on that prompt.  That prompt
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n

@@ -112,13 +112,13 @@ class ChatTemplate:
             if name in QWEN4_UNSUPPORTED_EFFORTS:
                 raise ValueError(
                     f"unsupported reasoning_effort {name!r} for Qwen4: "
-                    "supported efforts are xhigh, high, low and off (or none, auto)"
+                    "supported efforts are xhigh, high, low and off (or medium, none, auto)"
                 )
             req_effort = kwargs.get("reasoning_effort")
             if isinstance(req_effort, str) and req_effort.strip().lower() in QWEN4_UNSUPPORTED_EFFORTS:
                 raise ValueError(
                     f"unsupported reasoning_effort {req_effort!r} for Qwen4: "
-                    "supported efforts are xhigh, high, low and off (or none, auto)"
+                    "supported efforts are xhigh, high, low and off (or medium, none, auto)"
                 )
             if req_effort in QWEN4_EFFORT_MAP:
                 kwargs["reasoning_effort"] = QWEN4_EFFORT_MAP[req_effort]
@@ -176,13 +176,13 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
 
 AUTO = "auto"
-EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
-          "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
+EFFORT = {"none": None, "off": None, "disabled": None, "false": None, "no_think": None,
+          "minimal": "low", "minimum": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
 QWEN4_EFFORTS = ("xhigh", "high", "low", "off")
-QWEN4_EFFORT_MAP = {"low": "low", "high": "high", "max": "xhigh", "xhigh": "xhigh", "off": "off", "none": "off"}
-QWEN4_UNSUPPORTED_EFFORTS = ("medium", "minimal")
+QWEN4_EFFORT_MAP = {"minimal": "low", "minimum": "low", "low": "low", "medium": "high", "high": "high", "max": "xhigh", "xhigh": "xhigh", "off": "off", "none": "off"}
+QWEN4_UNSUPPORTED_EFFORTS = ()
 EFFORT_NAMES = ("low", "medium", "high", "xhigh", "max")
 EFFORT_WORDS = "none, auto, low, medium, high, xhigh or max"
 
@@ -234,11 +234,11 @@ def qwen4_effort_value(value) -> str:
     if key in QWEN4_UNSUPPORTED_EFFORTS:
         raise ValueError(
             f"unsupported reasoning_effort {value!r} for Qwen4: "
-            "supported efforts are xhigh, high, low and off (or none, auto)"
+            "supported efforts are xhigh, high, low and off (or medium, none, auto)"
         )
     if key not in EFFORT:
         raise ValueError(
-            f"unknown reasoning effort {value!r}: use xhigh, high, low, off, none or auto"
+            f"unknown reasoning effort {value!r}: use xhigh, high, medium, low, minimal, minimum, off, none or auto"
         )
     level = EFFORT[key]
     if level is None:
