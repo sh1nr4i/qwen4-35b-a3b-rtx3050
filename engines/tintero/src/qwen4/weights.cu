@@ -44,6 +44,28 @@ __host__ __device__ __forceinline__ uint32_t q4_iq_signs8(uint32_t s7) {
 #endif
 }
 
+__device__ const uint32_t d_q4_iq3s_grid[512] = {IK2_IQ3S_GRID};
+[[maybe_unused]] static const uint32_t h_q4_iq3s_grid[512] = {IK2_IQ3S_GRID};
+
+__host__ __device__ __forceinline__ uint32_t q4_iq3s_grid_at(int idx) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(d_q4_iq3s_grid + idx);
+#else
+    return h_q4_iq3s_grid[idx];
+#endif
+}
+
+// One weight of an IQ3_S 256-weight block: lane is the position inside the 32-weight group ib.
+__host__ __device__ __forceinline__ float iq3s_at(const uint8_t* block, int lane, int ib, float d) {
+    const int l = lane >> 3, j = lane & 7;
+    const uint8_t qs = block[2 + 8 * ib + 2 * l + (j >> 2)];
+    const int grid = qs | ((block[66 + ib] << (8 - 2 * l - (j >> 2))) & 256);
+    const int sc = (block[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+    const float w = d * static_cast<float>(1 + 2 * sc) *
+                    static_cast<float>((q4_iq3s_grid_at(grid) >> (8 * (j & 3))) & 0xFFu);
+    return ((block[74 + 4 * ib + l] >> j) & 1) ? -w : w;
+}
+
 __host__ __device__ float half_at(const uint8_t* p) {
     return __half2float(__ushort_as_half(static_cast<uint16_t>(p[0] | p[1] << 8)));
 }
@@ -113,6 +135,9 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
         const uint32_t g = q4_iq3xxs_grid_at(block[2 + 8 * ib32 + 2 * l + (j >> 2)]);
         const float w = static_cast<float>((g >> (8 * (j & 3))) & 0xFFu);
         return db * w * (((signs >> j) & 1u) ? -1.0f : 1.0f);
+    } else if constexpr (type == QUANT_IQ3_S) {
+        const auto* block = row + size_t(i / 256) * 110;
+        return iq3s_at(block, i % 32, i % 256 / 32, half_at(block));
     } else if constexpr (type == QUANT_Q2_K) {
         const auto* block = row + size_t(i / 256) * 84;
         const int loc = i % 256;
@@ -203,6 +228,7 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_Q5_K: return f(Format<QUANT_Q5_K>{});
         case QUANT_Q6_K: return f(Format<QUANT_Q6_K>{});
         case QUANT_IQ3_XXS: return f(Format<QUANT_IQ3_XXS>{});
+        case QUANT_IQ3_S: return f(Format<QUANT_IQ3_S>{});
         case QUANT_IQ4_NL: return f(Format<QUANT_IQ4_NL>{});
         case QUANT_IQ4_XS: return f(Format<QUANT_IQ4_XS>{});
         default: throw std::runtime_error("Qwen4: unsupported GGUF weight type " + std::to_string(type));

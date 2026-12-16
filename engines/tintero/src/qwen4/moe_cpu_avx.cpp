@@ -1,4 +1,6 @@
 #include "moe_cpu_avx.hpp"
+#include "weights.hpp"
+#include "../ik2/ik2_iq_tables.h"
 
 #include <immintrin.h>
 #include <pthread.h>
@@ -580,6 +582,195 @@ static inline void dot4_q3k_q8k_mt(
     }
 }
 
+// ---- IQ3_S / IQ4_XS x Q8_K AVX2 / AVX-VNNI microkernels ----
+static const uint32_t kIQ3SGridHost[512] = {IK2_IQ3S_GRID};
+
+struct IqSignTable {
+    uint64_t v[256];
+    IqSignTable() {
+        for (int b = 0; b < 256; ++b) {
+            uint64_t m = 0;
+            for (int j = 0; j < 8; ++j) {
+                m |= uint64_t((b >> j) & 1 ? 0xFF : 0x01) << (8 * j);
+            }
+            v[b] = m;
+        }
+    }
+};
+static const IqSignTable kIqSignTable;
+
+// Unsigned byte x signed byte dot that never saturates int16 (Q3_K only needs <= 7).
+static inline __m256i dpbusd_safe(__m256i acc, __m256i u8, __m256i i8) {
+#if defined(__AVXVNNI__)
+    return _mm256_dpbusd_avx_epi32(acc, u8, i8);
+#else
+    const __m128i ul = _mm256_castsi256_si128(u8);
+    const __m128i uh = _mm256_extracti128_si256(u8, 1);
+    const __m128i il = _mm256_castsi256_si128(i8);
+    const __m128i ih = _mm256_extracti128_si256(i8, 1);
+    __m256i p = _mm256_madd_epi16(_mm256_cvtepu8_epi16(ul), _mm256_cvtepi8_epi16(il));
+    p = _mm256_add_epi32(p, _mm256_madd_epi16(_mm256_cvtepu8_epi16(uh), _mm256_cvtepi8_epi16(ih)));
+    return _mm256_add_epi32(acc, p);
+#endif
+}
+
+// IQ3_S is 110 bytes / 256 weights: d[2], qs[64], grid-hi[8], signs[32], scales[4].
+static inline __m256i iq3s_mags32(const uint8_t* __restrict__ qs, uint8_t hib) {
+    const uint32_t g0 = kIQ3SGridHost[int(qs[0]) | (((hib >> 0) & 1) << 8)];
+    const uint32_t g1 = kIQ3SGridHost[int(qs[1]) | (((hib >> 1) & 1) << 8)];
+    const uint32_t g2 = kIQ3SGridHost[int(qs[2]) | (((hib >> 2) & 1) << 8)];
+    const uint32_t g3 = kIQ3SGridHost[int(qs[3]) | (((hib >> 3) & 1) << 8)];
+    const uint32_t g4 = kIQ3SGridHost[int(qs[4]) | (((hib >> 4) & 1) << 8)];
+    const uint32_t g5 = kIQ3SGridHost[int(qs[5]) | (((hib >> 5) & 1) << 8)];
+    const uint32_t g6 = kIQ3SGridHost[int(qs[6]) | (((hib >> 6) & 1) << 8)];
+    const uint32_t g7 = kIQ3SGridHost[int(qs[7]) | (((hib >> 7) & 1) << 8)];
+    return _mm256_set_epi32(int(g7), int(g6), int(g5), int(g4), int(g3), int(g2), int(g1), int(g0));
+}
+
+static inline __m256i iq3s_sign_ctl(const uint8_t* __restrict__ signs) {
+    const __m128i lo = _mm_set_epi64x(static_cast<long long>(kIqSignTable.v[signs[1]]),
+                                      static_cast<long long>(kIqSignTable.v[signs[0]]));
+    const __m128i hi = _mm_set_epi64x(static_cast<long long>(kIqSignTable.v[signs[3]]),
+                                      static_cast<long long>(kIqSignTable.v[signs[2]]));
+    return _mm256_set_m128i(hi, lo);
+}
+
+template <int MT>
+static inline void dot4_iq3s_q8k(const uint8_t* __restrict__ w0,
+                                 const uint8_t* __restrict__ w1,
+                                 const uint8_t* __restrict__ w2,
+                                 const uint8_t* __restrict__ w3,
+                                 const BlockQ8K* const* __restrict__ ys,
+                                 int nb,
+                                 float out[4][MT])
+{
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc[4][MT];
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < MT; ++t) acc[r][t] = _mm256_setzero_ps();
+    const uint8_t* ws[4] = {w0, w1, w2, w3};
+
+    for (int i = 0; i < nb; ++i) {
+        float dy[MT];
+        for (int t = 0; t < MT; ++t) dy[t] = ys[t][i].d;
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* blk = ws[r] + size_t(i) * 110;
+            if (i + 2 < nb) _mm_prefetch(reinterpret_cast<const char*>(blk + 220), _MM_HINT_T0);
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float d_raw = fp16_to_f32(dh);
+            __m256i isum[MT];
+            for (int t = 0; t < MT; ++t) isum[t] = zero;
+            for (int g = 0; g < 8; ++g) {
+                const __m256i mags = iq3s_mags32(blk + 2 + 8 * g, blk[66 + g]);
+                const __m256i sctl = iq3s_sign_ctl(blk + 74 + 4 * g);
+                const int sc = (blk[106 + (g >> 1)] >> (4 * (g & 1))) & 15;
+                const __m256i scale = _mm256_set1_epi32(1 + 2 * sc);
+                for (int t = 0; t < MT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(ys[t][i].qs + g * 32));
+                    const __m256i ysigned = _mm256_sign_epi8(yv, sctl);
+                    isum[t] = _mm256_add_epi32(isum[t], _mm256_mullo_epi32(dpbusd_safe(zero, mags, ysigned), scale));
+                }
+            }
+            for (int t = 0; t < MT; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(d_raw * dy[t]), _mm256_cvtepi32_ps(isum[t]), acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < MT; ++t) out[r][t] = hsum256_ps(acc[r][t]);
+}
+
+static inline void dot4_iq3s_q8k_m1(
+    const uint8_t* w0, const uint8_t* w1, const uint8_t* w2, const uint8_t* w3,
+    const BlockQ8K* y, int nb, float out4[4]) {
+    const BlockQ8K* ys[1] = {y};
+    float tmp[4][1];
+    dot4_iq3s_q8k<1>(w0, w1, w2, w3, ys, nb, tmp);
+    for (int r = 0; r < 4; ++r) out4[r] = tmp[r][0];
+}
+
+// IQ4_XS is 136 bytes / 256 weights: d[2], scales-hi[2], scales-lo[4], qs[128].
+static constexpr int8_t kIq4nlValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+static inline __m256i iq4xs_weights32(const uint8_t* __restrict__ qs) {
+    const __m128i tbl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4nlValues));
+    const __m256i table = _mm256_set_m128i(tbl, tbl);
+    const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m128i lo = _mm_and_si128(q, _mm_set1_epi8(0x0F));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), _mm_set1_epi8(0x0F));
+    const __m256i idx_lo = _mm256_castsi128_si256(lo);
+    const __m256i idx_hi = _mm256_inserti128_si256(_mm256_setzero_si256(), hi, 1);
+    const __m256i v_lo = _mm256_shuffle_epi8(table, idx_lo);
+    const __m256i v_hi = _mm256_shuffle_epi8(table, idx_hi);
+    return _mm256_blend_epi32(v_lo, v_hi, 0xF0);
+}
+
+template <int MT>
+static inline void dot4_iq4xs_q8k(const uint8_t* __restrict__ w0,
+                                  const uint8_t* __restrict__ w1,
+                                  const uint8_t* __restrict__ w2,
+                                  const uint8_t* __restrict__ w3,
+                                  const BlockQ8K* const* __restrict__ ys,
+                                  int nb,
+                                  float out[4][MT])
+{
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i one = _mm256_set1_epi8(1);
+    __m256 acc[4][MT];
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < MT; ++t) acc[r][t] = _mm256_setzero_ps();
+    const uint8_t* ws[4] = {w0, w1, w2, w3};
+
+    for (int i = 0; i < nb; ++i) {
+        float dy[MT];
+        for (int t = 0; t < MT; ++t) dy[t] = ys[t][i].d;
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* blk = ws[r] + size_t(i) * 136;
+            if (i + 2 < nb) _mm_prefetch(reinterpret_cast<const char*>(blk + 272), _MM_HINT_T0);
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float d_raw = fp16_to_f32(dh);
+            const uint32_t sh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8);
+            __m256i isum[MT];
+            for (int t = 0; t < MT; ++t) isum[t] = zero;
+            for (int g = 0; g < 8; ++g) {
+                const __m256i wq = iq4xs_weights32(blk + 8 + 16 * g);
+                const __m256i neg = _mm256_cmpgt_epi8(zero, wq);
+                const __m256i corr_mask = _mm256_and_si256(neg, one);
+                const int ls = ((blk[4 + (g >> 1)] >> (4 * (g & 1))) & 15) | (int((sh >> (2 * g)) & 3u) << 4);
+                const __m256i scale = _mm256_set1_epi32(ls - 32);
+                for (int t = 0; t < MT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(ys[t][i].qs + g * 32));
+                    const __m256i raw = dpbusd_safe(zero, wq, yv);
+                    const __m256i corr = dpbusd_safe(zero, corr_mask, yv);
+                    const __m256i dot = _mm256_sub_epi32(raw, _mm256_slli_epi32(corr, 8));
+                    isum[t] = _mm256_add_epi32(isum[t], _mm256_mullo_epi32(dot, scale));
+                }
+            }
+            for (int t = 0; t < MT; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(_mm256_set1_ps(d_raw * dy[t]), _mm256_cvtepi32_ps(isum[t]), acc[r][t]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < MT; ++t) out[r][t] = hsum256_ps(acc[r][t]);
+}
+
+static inline void dot4_iq4xs_q8k_m1(
+    const uint8_t* w0, const uint8_t* w1, const uint8_t* w2, const uint8_t* w3,
+    const BlockQ8K* y, int nb, float out4[4]) {
+    const BlockQ8K* ys[1] = {y};
+    float tmp[4][1];
+    dot4_iq4xs_q8k<1>(w0, w1, w2, w3, ys, nb, tmp);
+    for (int r = 0; r < 4; ++r) out4[r] = tmp[r][0];
+}
+
 static inline float silu_f(float x) {
     return x / (1.0f + std::exp(-x));
 }
@@ -641,7 +832,8 @@ struct ColdMoeWorkerPool {
     size_t out_stride = 0;
     float* out_host = nullptr;
     bool accumulate = false;
-    bool is_q3k = false;
+    uint32_t gu_type = QUANT_Q4_K;
+    uint32_t dn_type = QUANT_Q4_K;
     bool active_async = false;
     bool tid0_ran = false;
 
@@ -871,8 +1063,12 @@ struct ColdMoeWorkerPool {
     }
 
     void process_gu_tile(int u, int r0, int r_end) const {
-        if (is_q3k) process_gu_tile_impl<true>(u, r0, r_end);
-        else process_gu_tile_impl<false>(u, r0, r_end);
+        switch (gu_type) {
+            case QUANT_Q3_K: process_gu_tile_impl<true>(u, r0, r_end); break;
+            case QUANT_IQ3_S: process_gu_tile_iq<false>(u, r0, r_end); break;
+            case QUANT_IQ4_XS: process_gu_tile_iq<true>(u, r0, r_end); break;
+            default: process_gu_tile_impl<false>(u, r0, r_end); break;
+        }
     }
 
     template <bool Q3K>
@@ -1000,8 +1196,94 @@ struct ColdMoeWorkerPool {
     }
 
     void process_dn_tile(int u, int r0, int r_end, float* __restrict__ my_out) const {
-        if (is_q3k) process_dn_tile_impl<true>(u, r0, r_end, my_out);
-        else process_dn_tile_impl<false>(u, r0, r_end, my_out);
+        switch (dn_type) {
+            case QUANT_Q3_K: process_dn_tile_impl<true>(u, r0, r_end, my_out); break;
+            case QUANT_IQ3_S: process_dn_tile_iq<false>(u, r0, r_end, my_out); break;
+            case QUANT_IQ4_XS: process_dn_tile_iq<true>(u, r0, r_end, my_out); break;
+            default: process_dn_tile_impl<false>(u, r0, r_end, my_out); break;
+        }
+    }
+
+    template <bool IQ4>
+    void process_gu_tile_iq(int u, int r0, int r_end) const {
+        const UniqueExp& E = uniq[u];
+        const uint8_t* gate_ptr = E.ptr;
+        const uint8_t* up_ptr = E.ptr + gate_bytes;
+        for (int k = 0; k < E.n_tok; ++k) {
+            const int m = E.tok_idx[k];
+            const BlockQ8K* qx_m = qx + size_t(m) * nb_w;
+            float* mid_dst = mid_f + (size_t(u) * M + m) * ff_dim;
+            int r = r0;
+            for (; r + 3 < r_end; r += 4) {
+                const uint8_t* g0 = gate_ptr + size_t(r) * gate_row_bytes;
+                const uint8_t* u0 = up_ptr + size_t(r) * gate_row_bytes;
+                float gv[4], uv[4];
+                if constexpr (IQ4) {
+                    dot4_iq4xs_q8k_m1(g0, g0 + gate_row_bytes, g0 + 2 * gate_row_bytes, g0 + 3 * gate_row_bytes, qx_m, nb_w, gv);
+                    dot4_iq4xs_q8k_m1(u0, u0 + gate_row_bytes, u0 + 2 * gate_row_bytes, u0 + 3 * gate_row_bytes, qx_m, nb_w, uv);
+                } else {
+                    dot4_iq3s_q8k_m1(g0, g0 + gate_row_bytes, g0 + 2 * gate_row_bytes, g0 + 3 * gate_row_bytes, qx_m, nb_w, gv);
+                    dot4_iq3s_q8k_m1(u0, u0 + gate_row_bytes, u0 + 2 * gate_row_bytes, u0 + 3 * gate_row_bytes, qx_m, nb_w, uv);
+                }
+                for (int j = 0; j < 4; ++j) mid_dst[r + j] = silu_f(gv[j]) * uv[j];
+            }
+            for (; r < r_end; ++r) {
+                const uint8_t* g0 = gate_ptr + size_t(r) * gate_row_bytes;
+                const uint8_t* u0 = up_ptr + size_t(r) * gate_row_bytes;
+                float gv[4], uv[4];
+                if constexpr (IQ4) {
+                    dot4_iq4xs_q8k_m1(g0, g0, g0, g0, qx_m, nb_w, gv);
+                    dot4_iq4xs_q8k_m1(u0, u0, u0, u0, qx_m, nb_w, uv);
+                } else {
+                    dot4_iq3s_q8k_m1(g0, g0, g0, g0, qx_m, nb_w, gv);
+                    dot4_iq3s_q8k_m1(u0, u0, u0, u0, qx_m, nb_w, uv);
+                }
+                mid_dst[r] = silu_f(gv[0]) * uv[0];
+            }
+        }
+    }
+
+    template <bool IQ4>
+    void process_dn_tile_iq(int u, int r0, int r_end, float* __restrict__ my_out) const {
+        const UniqueExp& E = uniq[u];
+        const uint8_t* down_ptr = E.ptr + 2 * gate_bytes;
+        for (int k = 0; k < E.n_tok; ++k) {
+            const int m = E.tok_idx[k];
+            const float w = E.tok_w[k];
+            const BlockQ8K* qm = qmid + (size_t(u) * M + m) * nb_ff;
+            float* dst = my_out + size_t(m) * width;
+            int r = r0;
+            for (; r + 3 < r_end; r += 4) {
+                const uint8_t* d0 = down_ptr + size_t(r) * down_row_bytes;
+                float dv[4];
+                if constexpr (IQ4) {
+                    dot4_iq4xs_q8k_m1(d0, d0 + down_row_bytes, d0 + 2 * down_row_bytes, d0 + 3 * down_row_bytes, qm, nb_ff, dv);
+                } else {
+                    dot4_iq3s_q8k_m1(d0, d0 + down_row_bytes, d0 + 2 * down_row_bytes, d0 + 3 * down_row_bytes, qm, nb_ff, dv);
+                }
+                dst[r] += w * dv[0];
+                dst[r + 1] += w * dv[1];
+                dst[r + 2] += w * dv[2];
+                dst[r + 3] += w * dv[3];
+            }
+            for (; r < r_end; ++r) {
+                const uint8_t* d0 = down_ptr + size_t(r) * down_row_bytes;
+                float dv[4];
+                if constexpr (IQ4) dot4_iq4xs_q8k_m1(d0, d0, d0, d0, qm, nb_ff, dv);
+                else dot4_iq3s_q8k_m1(d0, d0, d0, d0, qm, nb_ff, dv);
+                dst[r] += w * dv[0];
+            }
+        }
+    }
+
+    void process_gu_tile_iq_dispatch(int u, int r0, int r_end) const {
+        if (gu_type == QUANT_IQ4_XS) process_gu_tile_iq<true>(u, r0, r_end);
+        else process_gu_tile_iq<false>(u, r0, r_end);
+    }
+
+    void process_dn_tile_iq_dispatch(int u, int r0, int r_end, float* __restrict__ my_out) const {
+        if (dn_type == QUANT_IQ4_XS) process_dn_tile_iq<true>(u, r0, r_end, my_out);
+        else process_dn_tile_iq<false>(u, r0, r_end, my_out);
     }
 
     void run_worker(int tid) {
@@ -1114,6 +1396,15 @@ static ColdMoeWorkerPool& get_pool() {
     return pool;
 }
 
+static inline size_t cpu_moe_block_bytes(uint32_t type) {
+    switch (type) {
+        case QUANT_Q3_K:
+        case QUANT_IQ3_S: return 110;
+        case QUANT_IQ4_XS: return 136;
+        default: return 144;
+    }
+}
+
 static bool prepare_pool_job(
     ColdMoeWorkerPool& pool,
     int M, int width, int ff_dim, int k_used,
@@ -1123,7 +1414,8 @@ static bool prepare_pool_job(
     const uint8_t* const* expert_ptrs,
     float* out_host,
     bool accumulate,
-    bool is_q3k,
+    uint32_t gu_type,
+    uint32_t dn_type,
     int& req_threads_out)
 {
     if (pool.active_async) pool.wait();
@@ -1169,9 +1461,10 @@ static bool prepare_pool_job(
 
     const int nb_w = width >> 8;
     const int nb_ff = ff_dim >> 8;
-    const size_t blk_bytes = is_q3k ? 110 : 144;
-    const size_t gate_row_bytes = size_t(nb_w) * blk_bytes;
-    const size_t down_row_bytes = size_t(nb_ff) * blk_bytes;
+    const size_t gate_blk = cpu_moe_block_bytes(gu_type);
+    const size_t down_blk = cpu_moe_block_bytes(dn_type);
+    const size_t gate_row_bytes = size_t(nb_w) * gate_blk;
+    const size_t down_row_bytes = size_t(nb_ff) * down_blk;
     const size_t gate_bytes = size_t(ff_dim) * gate_row_bytes;
 
     if (pool.qx_buf.size() < size_t(M) * nb_w) pool.qx_buf.resize(size_t(M) * nb_w);
@@ -1214,7 +1507,8 @@ static bool prepare_pool_job(
     pool.out_stride = out_stride;
     pool.out_host = out_host;
     pool.accumulate = accumulate;
-    pool.is_q3k = is_q3k;
+    pool.gu_type = gu_type;
+    pool.dn_type = dn_type;
     return true;
 }
 
@@ -1233,7 +1527,7 @@ bool cpu_moe_q4k_forward_async(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, false, req_threads)) {
+                          out_host, accumulate, QUANT_Q4_K, QUANT_Q4_K, req_threads)) {
         return false;
     }
     pool.dispatch_async(req_threads);
@@ -1257,7 +1551,7 @@ void cpu_moe_q4k_forward(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, false, req_threads)) {
+                          out_host, accumulate, QUANT_Q4_K, QUANT_Q4_K, req_threads)) {
         return;
     }
     pool.dispatch(req_threads);
@@ -1276,7 +1570,7 @@ bool cpu_moe_q3k_forward_async(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, true, req_threads)) {
+                          out_host, accumulate, QUANT_Q3_K, QUANT_Q3_K, req_threads)) {
         return false;
     }
     pool.dispatch_async(req_threads);
@@ -1296,7 +1590,50 @@ void cpu_moe_q3k_forward(
     int req_threads = 8;
     if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
                           x_host, exp_ids, exp_w, expert_ptrs,
-                          out_host, accumulate, true, req_threads)) {
+                          out_host, accumulate, QUANT_Q3_K, QUANT_Q3_K, req_threads)) {
+        return;
+    }
+    pool.dispatch(req_threads);
+}
+
+bool cpu_moe_mixed_forward_async(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    uint32_t gate_up_type,
+    uint32_t down_type,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, gate_up_type, down_type, req_threads)) {
+        return false;
+    }
+    pool.dispatch_async(req_threads);
+    return true;
+}
+
+void cpu_moe_mixed_forward(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    uint32_t gate_up_type,
+    uint32_t down_type,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, gate_up_type, down_type, req_threads)) {
         return;
     }
     pool.dispatch(req_threads);

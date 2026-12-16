@@ -823,6 +823,12 @@ struct Session {
                 reset_model();
             }
         }
+        if (env_flag("TINTERO_QWEN4_PREFIX_DEBUG")) {
+            std::fprintf(stderr,
+                         "qwen4 prefix debug: total=%zu cache=%d reused=%zu live=%zu gen=%zu boundary=%zu parked=%zu\n",
+                         total, cache ? 1 : 0, reused, prefix.tokens.size(), prefix.gen_tokens.size(),
+                         prefix.boundary, parked_prefixes.size());
+        }
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
             rng.seed(static_cast<uint64_t>(req.seed));
@@ -882,6 +888,51 @@ struct Session {
             }
             if (stream && reused == total) write_line("PP", rid, "%zu %zu 0 0 %zu", total, total, reused);
             if (stop && !archive) {
+                // A cancel used to throw away every token read so far. Keep the full prompt when prefill
+                // finished, otherwise the last chunk-aligned checkpoint, so a retry resumes from it.
+                try {
+                if (cache && gpu_model && read == total && reused < total) {
+                    gpu_model->save_prefix(Point::PromptEnd);
+                    const size_t park_need = gpu_model->parked_prefix_bytes(GpuModel::kParkPromptEnd);
+                    if (park_need) {
+                        evict_for_anchor(park_need + sizeof(Prefix) + total * sizeof(int));
+                        auto data = gpu_model->park_prefix(GpuModel::kParkPromptEnd, /*keep_live=*/false);
+                        if (!data.empty()) {
+                            Prefix ap;
+                            ap.tokens = req.prompt;
+                            ap.has_prompt_end = true;
+                            ap.boundary = 0;
+                            ap.logits = logits;
+                            ap.positions = std::move(positions);
+                            ap.images = std::move(images);
+                            parked_prefixes.push_back({std::move(ap),
+                                                       std::make_shared<const std::vector<uint8_t>>(std::move(data)),
+                                                       req.ablate, ++prefix_park_clock, false});
+                            std::fprintf(stderr, "qwen4 prefix: kept full prompt %zu tokens after cancel (%.1f MiB, %zu slots)\n",
+                                         total, double(park_need) / double(size_t(1) << 20), parked_prefixes.size());
+                        }
+                    }
+                } else if (cache && gpu_model && boundary > 0 && boundary <= read) {
+                    const size_t park_need = gpu_model->parked_prefix_bytes(GpuModel::kParkChunkBoundary);
+                    if (park_need) {
+                        evict_for_anchor(park_need + sizeof(Prefix) + boundary * sizeof(int));
+                        auto data = gpu_model->park_prefix(GpuModel::kParkChunkBoundary, /*keep_live=*/false);
+                        if (!data.empty()) {
+                            Prefix ap;
+                            ap.tokens.assign(req.prompt.begin(), req.prompt.begin() + boundary);
+                            ap.has_prompt_end = false;
+                            ap.boundary = boundary;
+                            parked_prefixes.push_back({std::move(ap),
+                                                       std::make_shared<const std::vector<uint8_t>>(std::move(data)),
+                                                       req.ablate, ++prefix_park_clock, false});
+                            std::fprintf(stderr, "qwen4 prefix: kept %zu tokens after cancel (%.1f MiB, %zu slots)\n",
+                                         boundary, double(park_need) / double(size_t(1) << 20), parked_prefixes.size());
+                        }
+                    }
+                }
+                } catch (const std::exception&) {
+                    // A cancelled request must not fail because its checkpoint could not be parked.
+                }
                 prefix = {};
                 gpu_model->forget_prefix();
             } else if (cache && reused < total && read == total && !stop) {

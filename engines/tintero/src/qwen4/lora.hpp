@@ -158,15 +158,22 @@ LoraAdapters load_lora_adapters(const std::vector<std::string>& args, int64_t bl
                 const auto* base = base_shape(name);
                 if (!base) throw std::runtime_error("missing base tensor " + name);
                 if (!pair.a || !pair.b) throw std::runtime_error("missing LoRA factor for " + name);
-                const auto& a = pair.a->shape;
-                const auto& b = pair.b->shape;
+                const auto& raw_a = pair.a->shape;
+                const auto& raw_b = pair.b->shape;
                 const auto valid_dim = [](uint64_t n) { return n > 0 && n <= uint64_t(std::numeric_limits<int>::max()); };
-                if (base->size() != size_t(dims) || a.size() != base->size() || b.size() != base->size() ||
+                // Rank-1 GGUF adapters (e.g. hierophant) omit trailing 1 on 2D lora_a vectors [in].
+                uint64_t a0 = raw_a.size() >= 1 ? raw_a[0] : 0;
+                uint64_t a1 = raw_a.size() >= 2 ? raw_a[1] : (dims == 2 && raw_a.size() == 1 ? 1 : 0);
+                uint64_t b0 = raw_b.size() >= 1 ? raw_b[0] : 0;
+                uint64_t b1 = raw_b.size() >= 2 ? raw_b[1] : (dims == 2 && raw_b.size() == 1 ? 1 : 0);
+                const bool a_dim_ok = (dims == 2 && raw_a.size() == 1) || (raw_a.size() == size_t(dims));
+                const bool b_dim_ok = (dims == 2 && raw_b.size() == 1) || (raw_b.size() == size_t(dims));
+                if (base->size() != size_t(dims) || !a_dim_ok || !b_dim_ok ||
                     !std::all_of(base->begin(), base->end(), valid_dim) ||
-                    a[0] != (*base)[0] || b[1] != (*base)[1] || !valid_dim(a[1]) || a[1] != b[0] ||
-                    (dims == 3 && (a[2] != (*base)[2] || b[2] != (*base)[2])))
+                    a0 != (*base)[0] || b1 != (*base)[1] || !valid_dim(a1) || a1 != b0 ||
+                    (dims == 3 && (raw_a[2] != (*base)[2] || raw_b[2] != (*base)[2])))
                     throw std::runtime_error("incompatible LoRA shape for " + name);
-                const int rank = static_cast<int>(a[1]);
+                const int rank = static_cast<int>(a1);
                 const auto af = lora_factor(*file, *pair.a);
                 const auto bf = lora_factor(*file, *pair.b);
                 ranges.emplace_back(pair.a->offset, pair.a->offset + af.bytes);

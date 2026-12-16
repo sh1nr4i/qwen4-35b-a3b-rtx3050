@@ -57,4 +57,28 @@ bool cpu_moe_q3k_forward_async(
     float* out_host,
     bool accumulate = false);
 
+// Mixed-quant experts: gate/up share one type; down has its own type.
+// Supported: QUANT_Q4_K, QUANT_Q3_K, QUANT_IQ3_S, QUANT_IQ4_XS.
+void cpu_moe_mixed_forward(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    uint32_t gate_up_type,
+    uint32_t down_type,
+    bool accumulate = false);
+
+bool cpu_moe_mixed_forward_async(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    uint32_t gate_up_type,
+    uint32_t down_type,
+    bool accumulate = false);
+
 } // namespace qwen4

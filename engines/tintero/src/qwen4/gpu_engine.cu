@@ -218,6 +218,28 @@ inline float host_half_to_float(const uint8_t* p) {
     return __half2float(__ushort_as_half(bits));
 }
 
+__device__ const uint32_t kIQ3SGrid[512] = {IK2_IQ3S_GRID};
+static const uint32_t kIQ3SGridHost[512] = {IK2_IQ3S_GRID};
+
+__host__ __device__ __forceinline__ uint32_t iq3s_grid_at(int idx) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(kIQ3SGrid + idx);
+#else
+    return kIQ3SGridHost[idx];
+#endif
+}
+
+// One weight of an IQ3_S 256-weight block: lane is the position inside the 32-weight group ib.
+__host__ __device__ __forceinline__ float iq3s_weight(const uint8_t* block, int lane, int ib, float d) {
+    const int l = lane >> 3, j = lane & 7;
+    const uint8_t qs = block[2 + 8 * ib + 2 * l + (j >> 2)];
+    const int grid = qs | ((block[66 + ib] << (8 - 2 * l - (j >> 2))) & 256);
+    const int sc = (block[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+    const float w = d * static_cast<float>(1 + 2 * sc) *
+                    static_cast<float>((iq3s_grid_at(grid) >> (8 * (j & 3))) & 0xFFu);
+    return ((block[74 + 4 * ib + l] >> j) & 1) ? -w : w;
+}
+
 void unpack_host_row(uint32_t type, const uint8_t* row, int width, float scale, float* dst) {
     static constexpr int8_t kIQ4NL[16] = {
         -127, -104, -83, -65, -49, -35, -22, -10,
@@ -336,6 +358,19 @@ void unpack_host_row(uint32_t type, const uint8_t* row, int width, float scale, 
                             dst[b * 256 + ib32 * 32 + l * 8 + j] = db * w0 * (((signs >> j) & 1u) ? -1.0f : 1.0f);
                             dst[b * 256 + ib32 * 32 + l * 8 + 4 + j] = db * w1 * (((signs >> (j + 4)) & 1u) ? -1.0f : 1.0f);
                         }
+                    }
+                }
+            }
+            return;
+        }
+        case QUANT_IQ3_S: {
+            const int nb = width / 256;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + size_t(b) * 110;
+                const float d = host_half_to_float(blk);
+                for (int ib = 0; ib < 8; ++ib) {
+                    for (int lane = 0; lane < 32; ++lane) {
+                        dst[b * 256 + ib * 32 + lane] = iq3s_weight(blk, lane, ib, d) * scale;
                     }
                 }
             }
@@ -754,6 +789,17 @@ __device__ __forceinline__ float dot_quant_row_bytewise(const uint8_t* __restric
                 }
             }
         }
+    } else if constexpr (Q == QUANT_IQ3_S) {
+        const int nb = K >> 8;
+        for (int b = start_b; b < nb; b += stride_b) {
+            const uint8_t* blk = row + size_t(b) * 110;
+            const float d = load_half_u8(blk);
+            const float* xb = x + (b << 8);
+            #pragma unroll
+            for (int ib = 0; ib < 8; ++ib) {
+                sum = fmaf(iq3s_weight(blk, lane, ib, d), xb[(ib << 5) + lane], sum);
+            }
+        }
     } else {
         static_assert(Q == QUANT_Q5_K);
         const int nb = K >> 8;
@@ -994,6 +1040,29 @@ __global__ void projection_rows_kernel(const uint8_t* weights, size_t row_bytes,
         float& out = y[size_t(slot) * out_stride + row];
         if constexpr (Add) out = fmaf(scale, value, out);
         else out = value;
+    }
+}
+
+template <Quant Q, int NT, bool Add>
+__global__ void projection_rows_multi_kernel(const uint8_t* weights, size_t row_bytes,
+                                             const float* x, float* y, int K, int N,
+                                             int M, float scale) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    const float* xs[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) xs[t] = x + size_t(min(t, M - 1)) * K;
+    float val[NT];
+    dot_quant_rows<Q, NT>(weights + size_t(row) * row_bytes, xs, K, threadIdx.x, 0, 1, val);
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < M) {
+                float& out = y[size_t(t) * N + row];
+                if constexpr (Add) out = fmaf(scale, val[t], out);
+                else out = val[t];
+            }
+        }
     }
 }
 
@@ -1843,6 +1912,112 @@ __device__ __forceinline__ void dot_q3k_q8_1_rows(const uint8_t* __restrict__ ro
     for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(sum[t]);
 }
 
+// Bitwise two's-complement negation of 4 packed positive magnitudes (1..15) per 4-bit sign mask.
+__device__ __forceinline__ uint32_t pack_iq3s_4_i8(uint32_t g, uint32_t s4) {
+    const uint32_t neg = ((s4 * 0x10204080u) & 0x80808080u) >> 7;
+    return (g ^ (neg * 0xFFu)) + neg;
+}
+
+__device__ __forceinline__ int pack_iq4_nibbles_i8(uint32_t q4, int shift) {
+    const uint32_t b0 = uint32_t(static_cast<uint8_t>(kIQ4NLValues[(q4 >> (0 + shift)) & 15u]));
+    const uint32_t b1 = uint32_t(static_cast<uint8_t>(kIQ4NLValues[(q4 >> (8 + shift)) & 15u]));
+    const uint32_t b2 = uint32_t(static_cast<uint8_t>(kIQ4NLValues[(q4 >> (16 + shift)) & 15u]));
+    const uint32_t b3 = uint32_t(static_cast<uint8_t>(kIQ4NLValues[(q4 >> (24 + shift)) & 15u]));
+    return static_cast<int>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+template <Quant Q, int NT>
+__device__ __forceinline__ void dot_iq_q8_1_gate_up_rows(const uint8_t* __restrict__ g_row,
+                                                         const uint8_t* __restrict__ u_row,
+                                                         const int8_t* __restrict__ xq_base,
+                                                         const __half2* __restrict__ xds_base,
+                                                         const int tok_ids[NT],
+                                                         int K, int lane,
+                                                         float g_out[NT], float u_out[NT]) {
+    float g_sum[NT], u_sum[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { g_sum[t] = 0.0f; u_sum[t] = 0.0f; }
+
+    const int nb = K >> 8;
+    const int K_blks = K >> 5;
+    const int ib = lane >> 2;      // 0..7 (32-weight sub-block)
+    const int q_pair = lane & 3;   // 0..3 (8 weights per lane)
+
+    for (int b = 0; b < nb; ++b) {
+        if constexpr (Q == QUANT_IQ3_S) {
+            const uint8_t* g_blk = g_row + size_t(b) * 110;
+            const uint8_t* u_blk = u_row + size_t(b) * 110;
+
+            const int qs_off = 2 + (ib << 3) + (q_pair << 1);
+            const uint8_t gh = g_blk[66 + ib];
+            const uint8_t g_sig = g_blk[74 + (ib << 2) + q_pair];
+            const int g_w0 = static_cast<int>(pack_iq3s_4_i8(
+                iq3s_grid_at(int(g_blk[qs_off]) | (((gh >> (q_pair << 1)) & 1) << 8)), g_sig & 15u));
+            const int g_w1 = static_cast<int>(pack_iq3s_4_i8(
+                iq3s_grid_at(int(g_blk[qs_off + 1]) | (((gh >> ((q_pair << 1) + 1)) & 1) << 8)), g_sig >> 4));
+            const int g_sc = (g_blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+            const float g_ds = load_half_u8(g_blk) * static_cast<float>(1 + (g_sc << 1));
+
+            const uint8_t uh = u_blk[66 + ib];
+            const uint8_t u_sig = u_blk[74 + (ib << 2) + q_pair];
+            const int u_w0 = static_cast<int>(pack_iq3s_4_i8(
+                iq3s_grid_at(int(u_blk[qs_off]) | (((uh >> (q_pair << 1)) & 1) << 8)), u_sig & 15u));
+            const int u_w1 = static_cast<int>(pack_iq3s_4_i8(
+                iq3s_grid_at(int(u_blk[qs_off + 1]) | (((uh >> ((q_pair << 1) + 1)) & 1) << 8)), u_sig >> 4));
+            const int u_sc = (u_blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+            const float u_ds = load_half_u8(u_blk) * static_cast<float>(1 + (u_sc << 1));
+
+            const int x_off = (b << 8) + (ib << 5) + (q_pair << 3);
+            const int sb = (b << 3) + ib;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const size_t tidx = size_t(tok_ids[t]);
+                const int2 x2 = *reinterpret_cast<const int2*>(xq_base + tidx * K + x_off);
+                const float dx = __low2float(xds_base[tidx * K_blks + sb]);
+                g_sum[t] = fmaf(g_ds * dx, static_cast<float>(__dp4a(g_w0, x2.x, __dp4a(g_w1, x2.y, 0))), g_sum[t]);
+                u_sum[t] = fmaf(u_ds * dx, static_cast<float>(__dp4a(u_w0, x2.x, __dp4a(u_w1, x2.y, 0))), u_sum[t]);
+            }
+        } else {
+            static_assert(Q == QUANT_IQ4_XS);
+            const uint8_t* g_blk = g_row + size_t(b) * 136;
+            const uint8_t* u_blk = u_row + size_t(b) * 136;
+
+            const int q_off = 8 + (ib << 4) + (q_pair << 2);
+            const uint32_t g_q4 = *reinterpret_cast<const uint32_t*>(g_blk + q_off);
+            const uint32_t u_q4 = *reinterpret_cast<const uint32_t*>(u_blk + q_off);
+            const int g_wl = pack_iq4_nibbles_i8(g_q4, 0), g_wh = pack_iq4_nibbles_i8(g_q4, 4);
+            const int u_wl = pack_iq4_nibbles_i8(u_q4, 0), u_wh = pack_iq4_nibbles_i8(u_q4, 4);
+
+            const uint32_t g_sh = uint32_t(g_blk[2]) | (uint32_t(g_blk[3]) << 8);
+            const int g_ls = ((g_blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (int((g_sh >> (2 * ib)) & 3u) << 4);
+            const float g_ds = load_half_u8(g_blk) * static_cast<float>(g_ls - 32);
+
+            const uint32_t u_sh = uint32_t(u_blk[2]) | (uint32_t(u_blk[3]) << 8);
+            const int u_ls = ((u_blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (int((u_sh >> (2 * ib)) & 3u) << 4);
+            const float u_ds = load_half_u8(u_blk) * static_cast<float>(u_ls - 32);
+
+            const int x_lo = (b << 8) + (ib << 5) + (q_pair << 2);
+            const int x_hi = x_lo + 16;
+            const int sb = (b << 3) + ib;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const size_t tidx = size_t(tok_ids[t]);
+                const int8_t* xq_t = xq_base + tidx * K;
+                const int xl = *reinterpret_cast<const int*>(xq_t + x_lo);
+                const int xh = *reinterpret_cast<const int*>(xq_t + x_hi);
+                const float dx = __low2float(xds_base[tidx * K_blks + sb]);
+                g_sum[t] = fmaf(g_ds * dx, static_cast<float>(__dp4a(g_wl, xl, __dp4a(g_wh, xh, 0))), g_sum[t]);
+                u_sum[t] = fmaf(u_ds * dx, static_cast<float>(__dp4a(u_wl, xl, __dp4a(u_wh, xh, 0))), u_sum[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        g_out[t] = warp_reduce_sum(g_sum[t]);
+        u_out[t] = warp_reduce_sum(u_sum[t]);
+    }
+}
+
 template <Quant Q>
 __global__ void gemv_quant_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                   const float* __restrict__ x, float* __restrict__ y,
@@ -2171,6 +2346,15 @@ __global__ void dequant_to_f32_kernel(const uint8_t* __restrict__ w, size_t row_
             ob[192 + lane] = fmaf(s6, float((q67 & 15) | (((hm >> 6) & 1) << 4)), -m6);
             ob[224 + lane] = fmaf(s7, float((q67 >> 4) | (((hm >> 7) & 1) << 4)), -m7);
         }
+    } else if constexpr (Q == QUANT_IQ3_S) {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * 110;
+            const float d = load_half_u8(blk);
+            float* ob = dst + (b << 8);
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) ob[(g << 5) + lane] = iq3s_weight(blk, lane, g, d);
+        }
     } else {
         static_assert(Q == QUANT_Q6_K);
         const int nb = K >> 8;
@@ -2213,6 +2397,7 @@ void dispatch_quant(uint32_t type, F&& f) {
         case QUANT_Q5_K: f(QTag<QUANT_Q5_K>{}); break;
         case QUANT_Q6_K: f(QTag<QUANT_Q6_K>{}); break;
         case QUANT_IQ3_XXS: f(QTag<QUANT_IQ3_XXS>{}); break;
+        case QUANT_IQ3_S: f(QTag<QUANT_IQ3_S>{}); break;
         case QUANT_IQ4_NL: f(QTag<QUANT_IQ4_NL>{}); break;
         case QUANT_IQ4_XS: f(QTag<QUANT_IQ4_XS>{}); break;
         default: throw std::runtime_error("Qwen4 GPU: unsupported quant type " + std::to_string(type));
@@ -2671,6 +2856,15 @@ __global__ void dequant_to_f16_kernel(const uint8_t* __restrict__ w, size_t row_
             ob[192 + lane] = __float2half_rn(fmaf(s6, float((q67 & 15) | (((hm >> 6) & 1) << 4)), -m6));
             ob[224 + lane] = __float2half_rn(fmaf(s7, float((q67 >> 4) | (((hm >> 7) & 1) << 4)), -m7));
         }
+    } else if constexpr (Q == QUANT_IQ3_S) {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * 110;
+            const float d = load_half_u8(blk);
+            __half* ob = dst + (b << 8);
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) ob[(g << 5) + lane] = __float2half_rn(iq3s_weight(blk, lane, g, d));
+        }
     } else {
         static_assert(Q == QUANT_Q6_K);
         const int nb = K >> 8;
@@ -2863,6 +3057,17 @@ __global__ void embed_broadcast_kernel(const uint8_t* __restrict__ table, size_t
                 int q = (qs[32 * (g >> 1) + lane] >> (4 * (g & 1))) & 15;
                 if constexpr (Q == QUANT_Q5_K) q |= ((hm >> g) & 1) << 4;
                 float v = d * float(s) * float(q) - dmin * float(mn);
+                const int i = (b << 8) + (g << 5) + lane;
+                for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
+            }
+        }
+    } else if constexpr (Q == QUANT_IQ3_S) {
+        const int nb = width >> 8;
+        for (int b = warp; b < nb; b += nwarps) {
+            const uint8_t* blk = src + size_t(b) * 110;
+            const float d = load_half_u8(blk);
+            for (int g = 0; g < 8; ++g) {
+                const float v = iq3s_weight(blk, lane, g, d);
                 const int i = (b << 8) + (g << 5) + lane;
                 for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
             }
@@ -6533,6 +6738,119 @@ __device__ __forceinline__ void moe_q3k_gate_up_q8_step(const uint8_t* __restric
     __syncthreads();
 }
 
+// Fast compact grouped Q3_K / IQ3_S / IQ4_XS x Q8_1 __dp4a MoE gate+up+SwiGLU for M >= 2.
+// Computes qsum into moe_mid_ds.y so downstream Q4_K / Q3_K down kernels read exact Q8_1 blocks.
+template <Quant Q, int NT, int MAX_NT>
+__device__ __forceinline__ void moe_iq_gate_up_q8_step(const uint8_t* __restrict__ g_base, size_t g_rb,
+                                                       const uint8_t* __restrict__ u_base, size_t u_rb,
+                                                       const int8_t* __restrict__ xq_base,
+                                                       const __half2* __restrict__ xds_base,
+                                                       const int* __restrict__ bucket_tok,
+                                                       int8_t* __restrict__ moe_mid_q,
+                                                       __half2* __restrict__ moe_mid_ds,
+                                                       float (&s_mid)[MAX_NT][32],
+                                                       int t, int actual, int row_base, int K, int ff_dim, int warp, int lane) {
+    int tids[NT];
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) tids[k] = bucket_tok[t + (k < actual ? k : (actual - 1))];
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float g[NT], u[NT];
+        dot_iq_q8_1_gate_up_rows<Q, NT>(g_base + size_t(r) * g_rb, u_base + size_t(r) * u_rb,
+                                        xq_base, xds_base, tids, K, lane, g, u);
+        if (lane == 0) {
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (k < actual) s_mid[k][warp * 4 + r] = (g[k] * d_sigmoid(g[k])) * u[k];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < actual) {
+        const float v = s_mid[warp][lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = __float2int_rn(v * id);
+        moe_mid_q[size_t(t + warp) * ff_dim + row_base + lane] = static_cast<int8_t>(q);
+
+        int qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffff, qsum, off);
+        if (lane == 0) {
+            moe_mid_ds[size_t(t + warp) * (ff_dim >> 5) + blockIdx.x] = __floats2half2_rn(d, d * float(qsum));
+        }
+    }
+    __syncthreads();
+}
+
+template <Quant Q, int MAX_NT>
+__global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
+                                                 const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
+                                                 const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
+                                                 const int* __restrict__ exp_offsets,
+                                                 const int* __restrict__ bucket_tok,
+                                                 int8_t* __restrict__ moe_mid_q,
+                                                 __half2* __restrict__ moe_mid_ds,
+                                                 int K, int ff_dim,
+                                                 const int* __restrict__ slot_of,
+                                                 const int* __restrict__ active_experts,
+                                                 const int* __restrict__ n_active) {
+    if (blockIdx.y >= *n_active) return;
+    const int exp = active_experts[blockIdx.y];
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+    const int row_base = blockIdx.x * 32;
+    if (row_base >= ff_dim) return;
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_base = gate_exps + e_idx * g_eb + size_t(row_base + warp * 4) * g_rb;
+    const uint8_t* u_base = up_exps + e_idx * u_eb + size_t(row_base + warp * 4) * u_rb;
+    __shared__ float s_mid[MAX_NT][32];
+
+    for (int t = start; t < end; ) {
+        const int rem = end - t;
+        if constexpr (MAX_NT >= 8) {
+            if (rem >= 5) {
+                const int act = (rem < 8) ? rem : 8;
+                moe_iq_gate_up_q8_step<Q, 8, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                     bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, act, row_base, K, ff_dim, warp, lane);
+                t += act;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) {
+                moe_iq_gate_up_q8_step<Q, 4, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                     bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, 4, row_base, K, ff_dim, warp, lane);
+                t += 4;
+                continue;
+            }
+            if (rem == 3) {
+                moe_iq_gate_up_q8_step<Q, 3, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                     bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, 3, row_base, K, ff_dim, warp, lane);
+                t += 3;
+                continue;
+            }
+        }
+        if (rem >= 2) {
+            moe_iq_gate_up_q8_step<Q, 2, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                 bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, 2, row_base, K, ff_dim, warp, lane);
+            t += 2;
+        } else {
+            moe_iq_gate_up_q8_step<Q, 1, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                 bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, 1, row_base, K, ff_dim, warp, lane);
+            t += 1;
+        }
+    }
+}
+
 template <int MAX_NT>
 __global__ void moe_grouped_gate_up_q3k_q8_kernel(const uint8_t* __restrict__ gate_exps, size_t g_rb, size_t g_eb,
                                                   const uint8_t* __restrict__ up_exps, size_t u_rb, size_t u_eb,
@@ -7285,6 +7603,173 @@ __global__ void moe_tile_down_q4k_q8_kernel(const uint8_t* __restrict__ down_exp
                             out[size_t(start + idx) * width + row] = c[rt][g][i];
                         }
                     }
+                }
+            }
+        }
+    }
+#endif
+}
+
+// ---- INT8 Tensor Core IQ3_S / IQ4_XS x Q8_1 MoE tile kernels (Ampere+ / sm_80+) ----
+//
+// Both IQ3_S (w = d * (1 + 2*sc) * q_s8, q_s8 in [-15..15]) and IQ4_XS (w = d * (ls - 32) * q_nl,
+// q_nl in [-127..113]) unpack losslessly to int8_t with 1 per-32-elem sub-block scale and 0 dmin.
+template <Quant Q>
+__device__ __forceinline__ void stage_iq_qs64_i8(const uint8_t* row, int k0, int s64, bool live, int seg,
+                                                 int8_t* dst_row, float dst_d[2]) {
+    if (!live) {
+        *reinterpret_cast<uint2*>(dst_row + seg * 8) = make_uint2(0, 0);
+        if ((seg & 3) == 0) dst_d[seg >> 2] = 0.0f;
+        return;
+    }
+    const int sub = seg >> 2;
+    const int q_pair = seg & 3;
+    const int ib = (s64 << 1) + sub;
+
+    if constexpr (Q == QUANT_IQ3_S) {
+        const uint8_t* blk = row + size_t(k0 >> 8) * 110;
+        const int qs_off = 2 + (ib << 3) + (q_pair << 1);
+        const uint8_t hib = blk[66 + ib];
+        const uint8_t sig = blk[74 + (ib << 2) + q_pair];
+        const uint32_t w0 = pack_iq3s_4_i8(
+            iq3s_grid_at(int(blk[qs_off]) | (((hib >> (q_pair << 1)) & 1) << 8)), sig & 15u);
+        const uint32_t w1 = pack_iq3s_4_i8(
+            iq3s_grid_at(int(blk[qs_off + 1]) | (((hib >> ((q_pair << 1) + 1)) & 1) << 8)), sig >> 4);
+        *reinterpret_cast<uint32_t*>(dst_row + seg * 8) = w0;
+        *reinterpret_cast<uint32_t*>(dst_row + seg * 8 + 4) = w1;
+        if (q_pair == 0) {
+            const int sc = (blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+            dst_d[sub] = load_half_u8(blk) * static_cast<float>(1 + (sc << 1));
+        }
+    } else {
+        static_assert(Q == QUANT_IQ4_XS);
+        const uint8_t* blk = row + size_t(k0 >> 8) * 136;
+        const uint32_t q4 = *reinterpret_cast<const uint32_t*>(blk + 8 + (ib << 4) + (q_pair << 2));
+        *reinterpret_cast<int*>(dst_row + (sub << 5) + (q_pair << 2)) = pack_iq4_nibbles_i8(q4, 0);
+        *reinterpret_cast<int*>(dst_row + (sub << 5) + 16 + (q_pair << 2)) = pack_iq4_nibbles_i8(q4, 4);
+        if (q_pair == 0) {
+            const uint32_t sh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8);
+            const int ls = ((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (int((sh >> (2 * ib)) & 3u) << 4);
+            dst_d[sub] = load_half_u8(blk) * static_cast<float>(ls - 32);
+        }
+    }
+}
+
+template <Quant Q>
+__global__ void moe_tile_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
+                                              size_t row_bytes, size_t expert_bytes,
+                                              const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
+                                              const int* __restrict__ exp_offsets, const int* __restrict__ bucket_tok,
+                                              __half* __restrict__ mid, int K, int ff_dim,
+                                              const int* __restrict__ slot_of) {
+#if __CUDA_ARCH__ >= 800
+    const int expert = blockIdx.y;
+    const int start = exp_offsets[expert];
+    const int count = exp_offsets[expert + 1] - start;
+    if (count <= 0) return;
+
+    const int row0 = blockIdx.x * kQ8TileRows;
+    const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
+    const int warp_m = warp & 1, warp_n = warp >> 1;
+    const int stage_row = tid >> 3, seg = tid & 7;
+    const int tok_row = tid >> 1, t_half = tid & 1;
+    const int K_blks = K >> 5;
+
+    __shared__ int8_t s_wg[kQ8TileRows][kQ8TileStride];
+    __shared__ int8_t s_wu[kQ8TileRows][kQ8TileStride];
+    __shared__ int8_t s_x[kQ8TileTokens][kQ8TileStride];
+    __shared__ float s_dg[kQ8TileRows][2], s_du[kQ8TileRows][2];
+    __shared__ __half s_dx[kQ8TileTokens][2];
+
+    const bool live_row = (row0 + stage_row) < ff_dim;
+    const uint8_t* gate_row = gate_exps + base + size_t(row0 + stage_row) * row_bytes;
+    const uint8_t* up_row = up_exps + base + size_t(row0 + stage_row) * row_bytes;
+
+    for (int t0 = 0; t0 < count; t0 += kQ8TileTokens) {
+        const int tokens = min(kQ8TileTokens, count - t0);
+        const int tok_base = warp_n * 32;
+        const int warp_tokens = max(0, min(32, tokens - tok_base));
+        const int warp_groups = (warp_tokens + 7) >> 3;
+        const int tok_idx = t0 + tok_row;
+        const int tok = (tok_idx < count) ? bucket_tok[start + tok_idx] : -1;
+
+        float cg[4][4] = {}, cu[4][4] = {};
+        for (int k0 = 0; k0 < K; k0 += 256) {
+            #pragma unroll
+            for (int s64 = 0; s64 < 4; ++s64) {
+                const int k = k0 + s64 * 64;
+                stage_iq_qs64_i8<Q>(gate_row, k0, s64, live_row, seg, s_wg[stage_row], s_dg[stage_row]);
+                stage_iq_qs64_i8<Q>(up_row, k0, s64, live_row, seg, s_wu[stage_row], s_du[stage_row]);
+                if (tok >= 0) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(hidden_q + size_t(tok) * K + k + (t_half << 5));
+                    *reinterpret_cast<uint4*>(&s_x[tok_row][t_half << 5]) = xp[0];
+                    *reinterpret_cast<uint4*>(&s_x[tok_row][(t_half << 5) + 16]) = xp[1];
+                    s_dx[tok_row][t_half] = __low2half(hidden_ds[size_t(tok) * K_blks + (k >> 5) + t_half]);
+                } else {
+                    const uint4 z = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4*>(&s_x[tok_row][t_half << 5]) = z;
+                    *reinterpret_cast<uint4*>(&s_x[tok_row][(t_half << 5) + 16]) = z;
+                    s_dx[tok_row][t_half] = __float2half_rn(0.0f);
+                }
+                __syncthreads();
+
+                if (warp_groups > 0) {
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int col = sub * 32;
+                        const int r0 = warp_m * 16 + group, r1 = r0 + 8;
+                        const uint32_t ag[4] = {
+                            shared_u32_i8(&s_wg[r0][col + 4 * tig]),
+                            shared_u32_i8(&s_wg[r1][col + 4 * tig]),
+                            shared_u32_i8(&s_wg[r0][col + 4 * tig + 16]),
+                            shared_u32_i8(&s_wg[r1][col + 4 * tig + 16]),
+                        };
+                        const uint32_t au[4] = {
+                            shared_u32_i8(&s_wu[r0][col + 4 * tig]),
+                            shared_u32_i8(&s_wu[r1][col + 4 * tig]),
+                            shared_u32_i8(&s_wu[r0][col + 4 * tig + 16]),
+                            shared_u32_i8(&s_wu[r1][col + 4 * tig + 16]),
+                        };
+                        const float dg0 = s_dg[r0][sub], dg1 = s_dg[r1][sub];
+                        const float du0 = s_du[r0][sub], du1 = s_du[r1][sub];
+
+                        #pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            if (g >= warp_groups) break;
+                            const int tg = tok_base + g * 8;
+                            const uint32_t b0 = shared_u32_i8(&s_x[tg + group][col + 4 * tig]);
+                            const uint32_t b1 = shared_u32_i8(&s_x[tg + group][col + 4 * tig + 16]);
+                            int32_t idg[4] = {}, idu[4] = {};
+                            ik2::k::mma16832_s8(idg, ag, b0, b1);
+                            ik2::k::mma16832_s8(idu, au, b0, b1);
+
+                            const float dx0 = __half2float(s_dx[tg + 2 * tig][sub]);
+                            const float dx1 = __half2float(s_dx[tg + 2 * tig + 1][sub]);
+                            cg[g][0] = fmaf(dg0 * dx0, float(idg[0]), cg[g][0]);
+                            cg[g][1] = fmaf(dg0 * dx1, float(idg[1]), cg[g][1]);
+                            cg[g][2] = fmaf(dg1 * dx0, float(idg[2]), cg[g][2]);
+                            cg[g][3] = fmaf(dg1 * dx1, float(idg[3]), cg[g][3]);
+                            cu[g][0] = fmaf(du0 * dx0, float(idu[0]), cu[g][0]);
+                            cu[g][1] = fmaf(du0 * dx1, float(idu[1]), cu[g][1]);
+                            cu[g][2] = fmaf(du1 * dx0, float(idu[2]), cu[g][2]);
+                            cu[g][3] = fmaf(du1 * dx1, float(idu[3]), cu[g][3]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g >= warp_groups) break;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = t0 + tok_base + g * 8 + 2 * tig + (i & 1);
+                const int row = row0 + warp_m * 16 + group + (i >> 1) * 8;
+                if (idx < count && row < ff_dim) {
+                    const float v = cg[g][i];
+                    mid[size_t(start + idx) * ff_dim + row] = __float2half_rn((v * d_sigmoid(v)) * cu[g][i]);
                 }
             }
         }
@@ -9334,7 +9819,7 @@ struct GpuModel::Impl {
     GpuBuf d_ple_indices, d_ple_emb, d_ple_key, d_ple_val, d_ple_norm_buf, d_ple_gates;
 
     GpuBuf d_router_logits, d_exp_ids, d_exp_w, d_moe_mid;
-    GpuBuf d_lora_low, d_lora_moe;
+    GpuBuf d_lora_low, d_lora_low_half, d_lora_moe;
     int dense_lora_rank = 0, expert_lora_rank = 0;
     GpuBuf d_exp_offsets, d_bucket_tok, d_bucket_w, d_bucket_pos;
     GpuBuf d_active_experts, d_n_active;
@@ -10542,6 +11027,7 @@ struct GpuModel::Impl {
         d_exp_w.free();
         d_moe_mid.free();
         d_lora_low.free();
+        d_lora_low_half.free();
         d_lora_moe.free();
         d_bucket_tok.free();
         d_bucket_w.free();
@@ -11307,11 +11793,66 @@ struct GpuModel::Impl {
         });
     }
 
+    template <bool Add, int NT>
+    void projection_rows_multi(uint32_t type, const uint8_t* data, size_t row_bytes,
+                               const float* x, float* y, int K, int N, int M, float scale = 1.0f) {
+        const size_t blocks = (size_t(N) + 3) / 4;
+        dispatch_quant(type, [&](auto tag) {
+            projection_rows_multi_kernel<decltype(tag)::value, NT, Add><<<blocks, dim3(32, 4), 0, stream>>>(
+                data, row_bytes, x, y, K, N, M, scale);
+        });
+    }
+
     void add_lora(const TensorView& tv, const float* x, float* y, int out_stride,
                   int slots, int input_repeat = 1, const int* ids = nullptr) {
         if (!tv.lora) return;
         auto* low = (active_lora_scratch ? active_lora_scratch->low : d_lora_low).as<float>();
+        const bool dense_contig = !ids && input_repeat == 1 && out_stride == tv.rows;
+        const void* x_f16 = nullptr;
         for (const LoraPair& pair : *tv.lora) {
+            if (dense_contig && slots > kSmallBatch && tensor_cores &&
+                pair.a.type == QUANT_F16 && pair.b.type == QUANT_F16) {
+                if (!x_f16) {
+                    const size_t x_count = size_t(slots) * tv.width;
+                    if (x == d_hidden.as<float>()) {
+                        if (!hidden_f16_valid) {
+                            d_hidden_f16.alloc(x_count * sizeof(__half));
+                            launch_float_to_half(x, d_hidden_f16.as<__half>(), x_count, stream);
+                            hidden_f16_valid = true;
+                        }
+                        x_f16 = d_hidden_f16.ptr;
+                    } else {
+                        d_linear_half.alloc(x_count * sizeof(__half));
+                        launch_float_to_half(x, d_linear_half.as<__half>(), x_count, stream);
+                        x_f16 = d_linear_half.ptr;
+                    }
+                }
+                const float one = 1.0f, zero = 0.0f;
+                check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, pair.rank, slots, tv.width, &one,
+                                          pair.a.data, CUDA_R_16F, tv.width, x_f16, CUDA_R_16F, tv.width,
+                                          &zero, low, CUDA_R_32F, pair.rank, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                             "cublasGemmEx lora_a");
+                const size_t low_count = size_t(slots) * pair.rank;
+                d_lora_low_half.alloc(low_count * sizeof(__half));
+                launch_float_to_half(low, d_lora_low_half.as<__half>(), low_count, stream);
+                check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, tv.rows, slots, pair.rank, &pair.scale,
+                                          pair.b.data, CUDA_R_16F, pair.rank, d_lora_low_half.ptr, CUDA_R_16F,
+                                          pair.rank, &one, y, CUDA_R_32F, tv.rows, CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                             "cublasGemmEx lora_b");
+                continue;
+            }
+            if (dense_contig && slots >= 2 && slots <= kSmallBatch) {
+                with_exact_token_count_2_8(slots, [&](auto nt) {
+                    constexpr int NT = decltype(nt)::value;
+                    projection_rows_multi<false, NT>(pair.a.type, pair.a.data, pair.a.row_bytes,
+                                                     x, low, tv.width, pair.rank, slots);
+                    projection_rows_multi<true, NT>(pair.b.type, pair.b.data, pair.b.row_bytes,
+                                                    low, y, pair.rank, tv.rows, slots, pair.scale);
+                });
+                continue;
+            }
             projection_rows<false>(pair.a.type, pair.a.data, pair.a.row_bytes, pair.a.row_bytes * pair.rank,
                                    x, low, tv.width, pair.rank, pair.rank, slots, input_repeat, ids, nullptr);
             projection_rows<true>(pair.b.type, pair.b.data, pair.b.row_bytes, pair.b.row_bytes * tv.rows,
@@ -12562,9 +13103,12 @@ struct GpuModel::Impl {
         // Start copying routed expert IDs (and weights if cold pruning) to host immediately on
         // copy_stream so the GPU runs the shared expert + VRAM-resident hits in parallel while
         // the CPU schedules miss uploads.
-        const bool cpu_moe_quant_ok =
-            (L.gate_exps.type == QUANT_Q4_K && L.up_exps.type == QUANT_Q4_K && L.down_exps.type == QUANT_Q4_K) ||
-            (L.gate_exps.type == QUANT_Q3_K && L.up_exps.type == QUANT_Q3_K && L.down_exps.type == QUANT_Q3_K);
+        const bool cpu_moe_quant_ok = [&]() {
+            const auto cpu_quant = [](uint32_t t) {
+                return t == QUANT_Q4_K || t == QUANT_Q3_K || t == QUANT_IQ3_S || t == QUANT_IQ4_XS;
+            };
+            return L.gate_exps.type == L.up_exps.type && cpu_quant(L.gate_exps.type) && cpu_quant(L.down_exps.type);
+        }();
         const bool use_cpu_moe = cpu_moe_enabled && use_overlap && host_store.active && !L.moe_fused &&
                                  cpu_moe_quant_ok && (width % 256 == 0) && (ff_dim % 256 == 0);
         if (use_cache && !layer_all_cached) {
@@ -12642,13 +13186,14 @@ struct GpuModel::Impl {
             swiglu_inplace_kernel<<<(n_sh + 255) / 256, 256, 0, stream>>>(d_shexp_g.as<float>(), d_shexp_u.as<float>(), n_sh);
         }
         if (!batch_decode && dense_opt_qfuse(is_sm89()) && M >= 2 && M <= kSmallBatch && tensor_cores && cc_major >= 8 &&
-            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
+            L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
             with_exact_token_count_2_8(M, [&](auto nt) {
                 shexp_down_q8_smem_multi_kernel<decltype(nt)::value><<<(L.down_shexp.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
                     L.down_shexp.data, L.down_shexp.row_bytes,
                     d_shexp_g.as<float>(), d_shexp_out.as<float>(), L.down_shexp.rows);
             });
+            add_lora(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>(), L.down_shexp.rows, M);
         } else {
             project(L.down_shexp, d_shexp_g.as<float>(), d_shexp_out.as<float>());
         }
@@ -12660,15 +13205,90 @@ struct GpuModel::Impl {
             const int slots = k_used * M;
             const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
             const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
-            const bool overlap_q4k =
-                gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K && L.down_exps.type == QUANT_Q4_K;
-            const bool overlap_q3k =
-                gate_tv.type == QUANT_Q3_K && up_tv.type == QUANT_Q3_K && L.down_exps.type == QUANT_Q3_K;
+            const bool gate_dp4a_ok =
+                (gate_tv.type == up_tv.type) && (gate_tv.row_bytes == up_tv.row_bytes) &&
+                (gate_tv.expert_bytes == up_tv.expert_bytes) &&
+                (gate_tv.type == QUANT_Q4_K || gate_tv.type == QUANT_Q3_K ||
+                 gate_tv.type == QUANT_IQ3_S || gate_tv.type == QUANT_IQ4_XS);
+            const bool down_dp4a_ok =
+                (L.down_exps.type == QUANT_Q4_K || L.down_exps.type == QUANT_Q3_K);
             const bool use_overlap_grouped =
                 (overlap_grouped_min_m > 0) && (M >= overlap_grouped_min_m) &&
                 !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
-                (overlap_q4k || overlap_q3k) &&
+                gate_dp4a_ok && down_dp4a_ok &&
                 (width % 256 == 0) && (ff_dim % 256 == 0) && (n_experts <= 256);
+
+            auto launch_dp4a_grouped = [&](const uint8_t* up_data, int max_active,
+                                           float* down_dst, const int* bucket_slot) {
+                const dim3 gu_grid(ff_dim >> 5, max_active), gu_block(32, 8);
+                auto launch_gu_q4k = [&](auto nt_tag) {
+                    moe_grouped_gate_up_q4k_q8_kernel<decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                auto launch_gu_q3k = [&](auto nt_tag) {
+                    moe_grouped_gate_up_q3k_q8_kernel<decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                auto launch_gu_iq = [&](auto q_tag, auto nt_tag) {
+                    moe_grouped_gate_up_iq_q8_kernel<decltype(q_tag)::value, decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                if (gate_tv.type == QUANT_Q4_K) {
+                    if (M == 2) launch_gu_q4k(std::integral_constant<int, 2>{});
+                    else launch_gu_q4k(std::integral_constant<int, 4>{});
+                } else if (gate_tv.type == QUANT_Q3_K) {
+                    if (M == 2) launch_gu_q3k(std::integral_constant<int, 2>{});
+                    else if (M <= 4) launch_gu_q3k(std::integral_constant<int, 4>{});
+                    else launch_gu_q3k(std::integral_constant<int, 8>{});
+                } else {
+                    auto run_iq = [&](auto q_tag) {
+                        if (M == 2) launch_gu_iq(q_tag, std::integral_constant<int, 2>{});
+                        else if (M <= 4) launch_gu_iq(q_tag, std::integral_constant<int, 4>{});
+                        else launch_gu_iq(q_tag, std::integral_constant<int, 8>{});
+                    };
+                    if (gate_tv.type == QUANT_IQ3_S) run_iq(QTag<QUANT_IQ3_S>{});
+                    else run_iq(QTag<QUANT_IQ4_XS>{});
+                }
+
+                const dim3 dn_grid((width + 7) / 8, max_active), dn_block(32, 8);
+                if (L.down_exps.type == QUANT_Q3_K) {
+                    auto run_dn_q3k = [&](auto nt_tag) {
+                        moe_grouped_down_slot_q3k_q8_kernel<decltype(nt_tag)::value><<<dn_grid, dn_block, 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                            d_exp_offsets.as<int>(), down_dst, ff_dim, width, L.slot_of(),
+                            d_active_experts.as<int>(), d_n_active.as<int>(), bucket_slot);
+                    };
+                    if (M == 2) run_dn_q3k(std::integral_constant<int, 2>{});
+                    else if (M <= 4) run_dn_q3k(std::integral_constant<int, 4>{});
+                    else run_dn_q3k(std::integral_constant<int, 8>{});
+                } else {
+                    auto run_dn_q4k = [&](auto nt_tag) {
+                        moe_grouped_down_slot_q4k_q8_kernel<decltype(nt_tag)::value><<<dn_grid, dn_block, 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                            d_exp_offsets.as<int>(), down_dst, ff_dim, width, L.slot_of(),
+                            d_active_experts.as<int>(), d_n_active.as<int>(), bucket_slot);
+                    };
+                    if (M == 2) run_dn_q4k(std::integral_constant<int, 2>{});
+                    else run_dn_q4k(std::integral_constant<int, 4>{});
+                }
+            };
 
             auto launch_overlap_grouped = [&](int want_hit, const float* w_filter, const int* row_filter) {
                 const int max_active = std::min(n_experts, slots);
@@ -12685,85 +13305,7 @@ struct GpuModel::Impl {
                 d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
                 d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
 
-                if (overlap_q3k) {
-                    if (M == 2) {
-                        moe_grouped_gate_up_q3k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else if (M <= 4) {
-                        moe_grouped_gate_up_q3k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_gate_up_q3k_q8_kernel<8><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
-
-                    if (M == 2) {
-                        moe_grouped_down_slot_q3k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
-                    } else if (M <= 4) {
-                        moe_grouped_down_slot_q3k_q8_kernel<4><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
-                    } else {
-                        moe_grouped_down_slot_q3k_q8_kernel<8><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
-                    }
-                } else {
-                    if (M == 2) {
-                        moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
-
-                    if (M == 2) {
-                        moe_grouped_down_slot_q4k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
-                    } else {
-                        moe_grouped_down_slot_q4k_q8_kernel<4><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
-                    }
-                }
+                launch_dp4a_grouped(up_data, max_active, d_moe_down_parts.as<float>(), d_bucket_pos.as<int>());
             };
 
             if (use_overlap_grouped) {
@@ -12919,12 +13461,15 @@ struct GpuModel::Impl {
             const int max_active = std::min(n_experts, M * k_used);
             const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
             const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
-            const bool dp4a_q4k =
-                gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K && L.down_exps.type == QUANT_Q4_K;
-            const bool dp4a_q3k =
-                gate_tv.type == QUANT_Q3_K && up_tv.type == QUANT_Q3_K && L.down_exps.type == QUANT_Q3_K;
+            const bool gate_dp4a_ok =
+                (gate_tv.type == up_tv.type) && (gate_tv.row_bytes == up_tv.row_bytes) &&
+                (gate_tv.expert_bytes == up_tv.expert_bytes) &&
+                (gate_tv.type == QUANT_Q4_K || gate_tv.type == QUANT_Q3_K ||
+                 gate_tv.type == QUANT_IQ3_S || gate_tv.type == QUANT_IQ4_XS);
+            const bool down_dp4a_ok =
+                (L.down_exps.type == QUANT_Q4_K || L.down_exps.type == QUANT_Q3_K);
             const bool use_qk_dp4a = !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
-                                     (dp4a_q4k || dp4a_q3k) &&
+                                     gate_dp4a_ok && down_dp4a_ok &&
                                      (width % 256 == 0) && (ff_dim % 256 == 0);
             if (use_qk_dp4a) {
                 ensure_hidden_q8(M);
@@ -12933,84 +13478,73 @@ struct GpuModel::Impl {
                 d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
                 d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
 
-                if (dp4a_q3k) {
-                    if (M == 2) {
-                        moe_grouped_gate_up_q3k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else if (M <= 4) {
-                        moe_grouped_gate_up_q3k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_gate_up_q3k_q8_kernel<8><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
-
-                    if (M == 2) {
-                        moe_grouped_down_slot_q3k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), slot_buf.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else if (M <= 4) {
-                        moe_grouped_down_slot_q3k_q8_kernel<4><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), slot_buf.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_down_slot_q3k_q8_kernel<8><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), slot_buf.as<float>(), ff_dim, width, L.slot_of(),
-                            d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
+                const dim3 gu_grid(ff_dim >> 5, max_active), gu_block(32, 8);
+                auto launch_gu_q4k = [&](auto nt_tag) {
+                    moe_grouped_gate_up_q4k_q8_kernel<decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                auto launch_gu_q3k = [&](auto nt_tag) {
+                    moe_grouped_gate_up_q3k_q8_kernel<decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                auto launch_gu_iq = [&](auto q_tag, auto nt_tag) {
+                    moe_grouped_gate_up_iq_q8_kernel<decltype(q_tag)::value, decltype(nt_tag)::value><<<gu_grid, gu_block, 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                };
+                if (gate_tv.type == QUANT_Q4_K) {
+                    if (M == 2) launch_gu_q4k(std::integral_constant<int, 2>{});
+                    else launch_gu_q4k(std::integral_constant<int, 4>{});
+                } else if (gate_tv.type == QUANT_Q3_K) {
+                    if (M == 2) launch_gu_q3k(std::integral_constant<int, 2>{});
+                    else if (M <= 4) launch_gu_q3k(std::integral_constant<int, 4>{});
+                    else launch_gu_q3k(std::integral_constant<int, 8>{});
                 } else {
-                    if (M == 2) {
-                        moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
-                            gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                            up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                            d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                            d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                            d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
-                            width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
+                    auto run_iq = [&](auto q_tag) {
+                        if (M == 2) launch_gu_iq(q_tag, std::integral_constant<int, 2>{});
+                        else if (M <= 4) launch_gu_iq(q_tag, std::integral_constant<int, 4>{});
+                        else launch_gu_iq(q_tag, std::integral_constant<int, 8>{});
+                    };
+                    if (gate_tv.type == QUANT_IQ3_S) run_iq(QTag<QUANT_IQ3_S>{});
+                    else run_iq(QTag<QUANT_IQ4_XS>{});
+                }
 
-                    if (M == 2) {
-                        moe_grouped_down_slot_q4k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                const dim3 dn_grid((width + 7) / 8, max_active), dn_block(32, 8);
+                if (L.down_exps.type == QUANT_Q3_K) {
+                    auto run_dn_q3k = [&](auto nt_tag) {
+                        moe_grouped_down_slot_q3k_q8_kernel<decltype(nt_tag)::value><<<dn_grid, dn_block, 0, stream>>>(
                             L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), slot_buf.as<float>(), ff_dim, width, L.slot_of(),
                             d_active_experts.as<int>(), d_n_active.as<int>());
-                    } else {
-                        moe_grouped_down_slot_q4k_q8_kernel<4><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                    };
+                    if (M == 2) run_dn_q3k(std::integral_constant<int, 2>{});
+                    else if (M <= 4) run_dn_q3k(std::integral_constant<int, 4>{});
+                    else run_dn_q3k(std::integral_constant<int, 8>{});
+                } else {
+                    auto run_dn_q4k = [&](auto nt_tag) {
+                        moe_grouped_down_slot_q4k_q8_kernel<decltype(nt_tag)::value><<<dn_grid, dn_block, 0, stream>>>(
                             L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
                             d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                             d_exp_offsets.as<int>(), slot_buf.as<float>(), ff_dim, width, L.slot_of(),
                             d_active_experts.as<int>(), d_n_active.as<int>());
-                    }
+                    };
+                    if (M == 2) run_dn_q4k(std::integral_constant<int, 2>{});
+                    else run_dn_q4k(std::integral_constant<int, 4>{});
                 }
             } else {
                 if (L.moe_fused) {
@@ -13775,7 +14309,8 @@ struct GpuModel::Impl {
         int layer_id = -1;
         int M = 0;
         bool is_decode = false;
-        bool is_q3k = false;
+        uint32_t gate_up_type = 0;
+        uint32_t down_type = 0;
         bool async_dispatched = false;
         std::vector<int> miss_slots;
         std::vector<float> orig_w;
@@ -13790,7 +14325,8 @@ struct GpuModel::Impl {
               layer_id(o.layer_id),
               M(o.M),
               is_decode(o.is_decode),
-              is_q3k(o.is_q3k),
+              gate_up_type(o.gate_up_type),
+              down_type(o.down_type),
               async_dispatched(std::exchange(o.async_dispatched, false)),
               miss_slots(std::move(o.miss_slots)),
               orig_w(std::move(o.orig_w)),
@@ -13802,7 +14338,8 @@ struct GpuModel::Impl {
                 layer_id = o.layer_id;
                 M = o.M;
                 is_decode = o.is_decode;
-                is_q3k = o.is_q3k;
+                gate_up_type = o.gate_up_type;
+                down_type = o.down_type;
                 async_dispatched = std::exchange(o.async_dispatched, false);
                 miss_slots = std::move(o.miss_slots);
                 orig_w = std::move(o.orig_w);
@@ -13848,6 +14385,13 @@ struct GpuModel::Impl {
 
     void run_pending_cpu_moe(PendingCpuMoe& p) {
         if (p.miss_slots.empty()) return;
+        if (env_flag("TINTERO_QWEN4_CPU_MOE_LOG")) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "qwen4 cpu moe: layer=%d M=%d experts=%zu gate_up=%u down=%u\n",
+                             p.layer_id, p.M, p.miss_slots.size(), p.gate_up_type, p.down_type);
+            }
+        }
         if (p.async_dispatched) {
             cpu_moe_q4k_wait();
             unpin_pending_cpu(p);
@@ -13871,13 +14415,9 @@ struct GpuModel::Impl {
                 slot_ptrs[sl] = ptr;
             }
             if (all_ram) {
-                if (p.is_q3k) {
-                    cpu_moe_q3k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                        p.orig_w.data(), slot_ptrs, h_cpu_moe_out, false);
-                } else {
-                    cpu_moe_q4k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                        p.orig_w.data(), slot_ptrs, h_cpu_moe_out, false);
-                }
+                cpu_moe_mixed_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                      p.orig_w.data(), slot_ptrs, h_cpu_moe_out,
+                                      p.gate_up_type, p.down_type, false);
                 check_cuda(cudaMemcpyAsync(d_cpu_moe_out.ptr, h_cpu_moe_out,
                                            size_t(p.M) * width * sizeof(float),
                                            cudaMemcpyHostToDevice, copy_stream), "upload cpu moe out");
@@ -13937,13 +14477,9 @@ struct GpuModel::Impl {
                     }
                 }
             }
-            if (p.is_q3k) {
-                cpu_moe_q3k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                    p.orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
-            } else {
-                cpu_moe_q4k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                    p.orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
-            }
+            cpu_moe_mixed_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                  p.orig_w.data(), slot_ptrs.data(), h_cpu_moe_out,
+                                  p.gate_up_type, p.down_type, !first_chunk);
             first_chunk = false;
             if (used_stage) {
                 check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record cpu moe stage");
@@ -14237,13 +14773,13 @@ struct GpuModel::Impl {
         }
 
         if (use_cpu_moe && !cpu_miss_slots.empty() && pending_cpu_out) {
-            const bool layer_is_q3k = (L.gate_exps.type == QUANT_Q3_K);
             pending_cpu_out->cleanup();
             pending_cpu_out->store = &host_store;
             pending_cpu_out->layer_id = L.id;
             pending_cpu_out->M = M;
             pending_cpu_out->is_decode = is_decode;
-            pending_cpu_out->is_q3k = layer_is_q3k;
+            pending_cpu_out->gate_up_type = L.gate_exps.type;
+            pending_cpu_out->down_type = L.down_exps.type;
             pending_cpu_out->miss_slots = std::move(cpu_miss_slots);
             pending_cpu_out->orig_w = std::move(cpu_orig_w);
             if (cpu_used_out) *cpu_used_out = true;
@@ -14261,13 +14797,10 @@ struct GpuModel::Impl {
                     pending_cpu_out->pins.push_back(ph);
                 }
                 if (all_ram) {
-                    pending_cpu_out->async_dispatched = layer_is_q3k
-                        ? cpu_moe_q3k_forward_async(
-                              M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                              pending_cpu_out->orig_w.data(), slot_ptrs, h_cpu_moe_out, false)
-                        : cpu_moe_q4k_forward_async(
-                              M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                              pending_cpu_out->orig_w.data(), slot_ptrs, h_cpu_moe_out, false);
+                    pending_cpu_out->async_dispatched = cpu_moe_mixed_forward_async(
+                        M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                        pending_cpu_out->orig_w.data(), slot_ptrs, h_cpu_moe_out,
+                        pending_cpu_out->gate_up_type, pending_cpu_out->down_type, false);
                     if (!pending_cpu_out->async_dispatched) {
                         unpin_pending_cpu(*pending_cpu_out);
                     }
@@ -14452,13 +14985,9 @@ struct GpuModel::Impl {
                             }
                         }
                     }
-                    if (L.gate_exps.type == QUANT_Q3_K) {
-                        cpu_moe_q3k_forward(M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                            cpu_orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
-                    } else {
-                        cpu_moe_q4k_forward(M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
-                                            cpu_orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
-                    }
+                    cpu_moe_mixed_forward(M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                          cpu_orig_w.data(), slot_ptrs.data(), h_cpu_moe_out,
+                                          L.gate_exps.type, L.down_exps.type, !first_chunk);
                     first_chunk = false;
                     if (used_stage) {
                         check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record cpu moe stage");
@@ -14533,26 +15062,25 @@ struct GpuModel::Impl {
             gate.row_bytes != up.row_bytes || gate.expert_bytes != up.expert_bytes) {
             return false;
         }
-        bool supported = true;
-        dispatch_quant(gate.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
-        dispatch_quant(down.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
-        if (!supported) return false;
+        bool fp16_supported = true;
+        dispatch_quant(gate.type, [&](auto tag) { fp16_supported &= mma_rows_supported<decltype(tag)::value>(); });
+        dispatch_quant(down.type, [&](auto tag) { fp16_supported &= mma_rows_supported<decltype(tag)::value>(); });
+        const bool gate_i8 = gate.type == QUANT_Q4_K || gate.type == QUANT_Q3_K ||
+                             gate.type == QUANT_IQ3_S || gate.type == QUANT_IQ4_XS;
+        const bool down_i8 = down.type == QUANT_Q4_K || down.type == QUANT_Q3_K;
+        const bool use_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+                            gate_i8 && down_i8 && (width % 256 == 0) && (ff_dim % 256 == 0);
+        if (!use_i8 && !fp16_supported) return false;
 
         const size_t pairs = size_t(M) * k_used;
         d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
 
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
-        const bool use_q4k_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
-                                gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K &&
-                                (width % 256 == 0) && (ff_dim % 256 == 0);
-        const bool use_q3k_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
-                                gate.type == QUANT_Q3_K && down.type == QUANT_Q3_K &&
-                                (width % 256 == 0) && (ff_dim % 256 == 0);
-        const bool use_atomic_down = (use_q4k_i8 || use_q3k_i8) && !env_flag("TINTERO_QWEN4_NO_MOE_ATOMIC");
+        const bool use_atomic_down = use_i8 && !env_flag("TINTERO_QWEN4_NO_MOE_ATOMIC");
         if (!use_atomic_down) {
             d_moe_slot_out.alloc(pairs * width * sizeof(float));
         }
-        if (use_q4k_i8 || use_q3k_i8) {
+        if (use_i8) {
             const int h_blks = M * (width >> 5);
             d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
             d_hidden_ds.alloc(size_t(h_blks) * sizeof(__half2));
@@ -14560,14 +15088,27 @@ struct GpuModel::Impl {
                 d_hidden.as<float>(), d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), h_blks);
 
             const dim3 q8_block(256);
-            if (use_q3k_i8) {
-                moe_tile_gate_up_q3k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, n_experts), q8_block, 0, stream>>>(
+            const dim3 gu_grid((ff_dim + kQ8TileRows - 1) / kQ8TileRows, n_experts);
+            if (gate.type == QUANT_Q3_K) {
+                moe_tile_gate_up_q3k_q8_kernel<<<gu_grid, q8_block, 0, stream>>>(
+                    gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                    width, ff_dim, L.slot_of());
+            } else if (gate.type == QUANT_Q4_K) {
+                moe_tile_gate_up_q4k_q8_kernel<<<gu_grid, q8_block, 0, stream>>>(
+                    gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                    d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
+                    width, ff_dim, L.slot_of());
+            } else if (gate.type == QUANT_IQ3_S) {
+                moe_tile_gate_up_iq_q8_kernel<QUANT_IQ3_S><<<gu_grid, q8_block, 0, stream>>>(
                     gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                     d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
                     width, ff_dim, L.slot_of());
             } else {
-                moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, n_experts), q8_block, 0, stream>>>(
+                moe_tile_gate_up_iq_q8_kernel<QUANT_IQ4_XS><<<gu_grid, q8_block, 0, stream>>>(
                     gate.data, up_data, gate.row_bytes, gate.expert_bytes,
                     d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
                     d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
@@ -14588,13 +15129,14 @@ struct GpuModel::Impl {
             float* down_dst = use_atomic_down ? d_block_out.as<float>() : d_moe_slot_out.as<float>();
             const int* down_tok = use_atomic_down ? d_bucket_tok.as<int>() : nullptr;
             const float* down_w = use_atomic_down ? d_bucket_w.as<float>() : nullptr;
-            if (use_q3k_i8) {
-                moe_tile_down_q3k_q8_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, n_experts), q8_block, 0, stream>>>(
+            const dim3 dn_grid((width + kQ8DownRows - 1) / kQ8DownRows, n_experts);
+            if (down.type == QUANT_Q3_K) {
+                moe_tile_down_q3k_q8_kernel<<<dn_grid, q8_block, 0, stream>>>(
                     down.data, down.row_bytes, down.expert_bytes,
                     d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                     d_exp_offsets.as<int>(), down_dst, ff_dim, width, L.slot_of(), down_tok, down_w);
             } else {
-                moe_tile_down_q4k_q8_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, n_experts), q8_block, 0, stream>>>(
+                moe_tile_down_q4k_q8_kernel<<<dn_grid, q8_block, 0, stream>>>(
                     down.data, down.row_bytes, down.expert_bytes,
                     d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
                     d_exp_offsets.as<int>(), down_dst, ff_dim, width, L.slot_of(), down_tok, down_w);
@@ -15244,7 +15786,9 @@ struct GpuModel::Impl {
         }
         auto launch_walk = [&](auto tag) {
             constexpr Quant Q = decltype(tag)::value;
-            if constexpr (Q == QUANT_Q4_0 || Q == QUANT_Q8_0 || Q == QUANT_F16 || Q == QUANT_BF16 || Q == QUANT_F32) {
+            if constexpr (Q == QUANT_Q4_0 || Q == QUANT_Q5_0 || Q == QUANT_Q8_0 || Q == QUANT_F16 ||
+                          Q == QUANT_BF16 || Q == QUANT_F32 || Q == QUANT_Q4_K || Q == QUANT_Q5_K ||
+                          Q == QUANT_Q6_K || Q == QUANT_IQ4_NL) {
                 dflash2_k::selector_walk_kernel<Q><<<1, 16 * 32, 0, stream>>>(
                     ranked.as<RankedLogit>(), shortlist, d_df_gate.as<float>(),
                     df_sel_pred.data, df_sel_pred.row_bytes,
@@ -15865,6 +16409,7 @@ struct GpuModel::Impl {
                         + pairs * (3 * sizeof(int) + 2 * sizeof(float))
                         + pairs * size_t(ff_dim) * (sizeof(__half) + sizeof(int8_t))
                         + pairs * size_t(ff_dim >> 5) * sizeof(__half2)
+                        + pairs * size_t(ff_dim) * sizeof(float)
                         + size_t(cand) * size_t(width) * (sizeof(int8_t) + sizeof(__half))
                         + (no_atomic ? pairs * size_t(width) * sizeof(float) : 0);
                     const size_t extra = (need_moe_b > cur_moe_b) ? (need_moe_b - cur_moe_b) : 0;
@@ -15893,6 +16438,7 @@ struct GpuModel::Impl {
                 d_shexp_logit.alloc(size_t(win_M_moe) * sizeof(float));
                 d_shexp_out.alloc(size_t(win_M_moe) * width * sizeof(float));
                 d_moe_mid_half.alloc(pairs * ff_dim * sizeof(__half));
+                d_moe_mid.alloc(pairs * ff_dim * sizeof(float));
                 d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
                 d_moe_mid_ds.alloc(pairs * size_t(ff_dim >> 5) * sizeof(__half2));
                 d_hidden_q8.alloc(size_t(win_M_moe) * width * sizeof(int8_t));
@@ -16125,6 +16671,12 @@ struct GpuModel::Impl {
             profiled_tokens[1] += W;
         }
 
+        const char* dump_res_path = std::getenv("TINTERO_QWEN4_DUMP_RES");
+        std::vector<uint16_t> dump_res_bf16;
+        if (dump_res_path && dump_res_path[0] && W > 0) {
+            dump_res_bf16.resize(size_t(n_layers) * ch);
+        }
+
         if (n_layers > 0) start_prefetch(0, -1);
 
         for (int i = 0; i < n_layers; ++i) {
@@ -16347,6 +16899,17 @@ struct GpuModel::Impl {
                     tick(kCombine, W);
                 }
             }
+            if (!dump_res_bf16.empty()) {
+                uint16_t* dst = dump_res_bf16.data() + size_t(i) * ch;
+                if (use_host_win_res) {
+                    check_cuda(cudaStreamSynchronize(stream), "sync dump host win_res");
+                    std::memcpy(dst, h_win_res + size_t(W - 1) * ch, size_t(ch) * sizeof(uint16_t));
+                } else {
+                    check_cuda(cudaMemcpyAsync(dst, d_win_res.as<uint16_t>() + size_t(W - 1) * ch,
+                                               size_t(ch) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream),
+                               "dump last win_res");
+                }
+            }
             if (cache.total_rows > 0) {
                 check_cuda(cudaEventRecord(pf_moe_done_ev[i & 1], stream), "record layer pf_moe_done");
                 pf_moe_done_rec[i & 1] = true;
@@ -16355,6 +16918,15 @@ struct GpuModel::Impl {
                 check_cuda(cudaStreamSynchronize(stream), "sync window progress");
                 const int est = std::clamp((W * (i + 1)) / n_layers, 1, W - 1);
                 on_progress(est);
+            }
+        }
+        if (!dump_res_bf16.empty()) {
+            check_cuda(cudaStreamSynchronize(stream), "sync dump res");
+            if (FILE* fp = std::fopen(dump_res_path, "ab")) {
+                const int32_t hdr[3] = {n_layers, streams, width};
+                std::fwrite(hdr, sizeof(int32_t), 3, fp);
+                std::fwrite(dump_res_bf16.data(), sizeof(uint16_t), dump_res_bf16.size(), fp);
+                std::fclose(fp);
             }
         }
         prefill_dequant_cache_on = false;
