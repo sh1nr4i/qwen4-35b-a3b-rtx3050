@@ -12,5 +12,7 @@ engines/tintero/build/
 qwen4-data/
 *.egg-info/
 *.gguf
+!loras/
+!loras/qwen4-cyber-lora.gguf
 *.gguf.aria2
 tintero-qwen4-think-tag-fix-ed8f0a9.patch

@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B-Cyber on RTX 3050 6 GB (Daily-Driver Fork)
+# Qwen4-35B-A3B (`unsloth/UD-Q3_K_XL`) on RTX 3050 6 GB (Daily-Driver Fork)
 
-Run the **`30.63 GiB` `Qwen4-35B-A3B-Cyber` sparse MoE** at **`262,144` context** on a **`6 GB VRAM` NVIDIA laptop** (`RTX 3050 Laptop`, `5,826 MiB` usable VRAM, `19 GiB` RAM, NVMe SSD) at **`30–58 tok/s`** decode with **`< 1.5 s`** cached multi-turn & New-Chat latency, on-demand GPU Vision, and **`~3 W P8`** idle power.
+Run **`Qwen4-35B-A3B` (`unsloth/UD-Q3_K_XL`) sparse MoE** at **`262,144` context** on a **`6 GB VRAM` NVIDIA laptop** (`RTX 3050 Laptop`, `5,826 MiB` usable VRAM, `19 GiB` RAM, NVMe SSD) with **`incoai` DFlash2 `Q4_K_M`**, on-demand GPU Vision (**`mmproj-Q4_K_S`**), your own converted LoRA, **`< 1.5 s`** cached multi-turn & New-Chat latency, and **`~3 W P8`** idle power.
 
 Built on a stripped, `CUDA` + `AVX2/AVX-VNNI` fork of [`GodGMN/tintero`](https://github.com/GodGMN/tintero) (`engines/tintero/`) and extended from the upstream [`LazyGreed/qwen4-35b-a3b-rtx3050`](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050) P15–P23 research baseline into a portable daily-driver OpenAI + Anthropic server.
 
@@ -58,26 +58,51 @@ cd qwen4-35b-a3b-rtx3050
 
 `scripts/build.sh` automatically detects your GPU SM architecture (`CUDA_ARCH=native`), CPU AVX-VNNI support, Ninja/Make, and CPU cores, and creates `.venv` with `jinja2`, `regex`, and `numpy`.
 
-### 2. Download Model & DFlash2 Drafter
+### 2. Download Model, DFlash2 Q4_K_M & Vision mmproj Q4_K_S
 
 Models are stored in `./qwen4-data/models` by default (override with `QWEN4_ROOT=/path/to/data` or `scripts/local.sh`):
 
 ```bash
-./scripts/download.sh Q4_K_M           # Primary: Q4_K_M (30.63 GiB) + DFlash2 Q8_0 + SHA-256 verify
-# ./scripts/download.sh Q3_K_M         # Smaller/faster quant option
-# ./scripts/download.sh Q4_K_M --mmproj  # Also download vision mmproj
+./scripts/download.sh                   # Default: unsloth UD-Q3_K_XL (2 shards) + incoai DFlash2 Q4_K_M + mmproj Q4_K_S
+# ./scripts/download.sh --no-mmproj     # Skip vision mmproj (text-only)
+# ./scripts/download.sh --dflash2-only  # Only update incoai-dflash2-Qwen4-35B-A3B-Q4_K_M.gguf
+# ./scripts/download.sh --mmproj-only   # Only update Qwen4-35B-A3B-mmproj-Q4_K_S.gguf
+# ./scripts/download.sh Q4_K_M          # Alternative single-file Cyber Q4_K_M quant
 ```
 
-Uses `hf` CLI when available, or automatically falls back to multi-connection `aria2c` / `curl`.
+Downloaded assets:
+- **Base Model (`UD-Q3_K_XL`)**: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` & `00002-of-00002.gguf`)
+- **DFlash2 Drafter (`Q4_K_M`)**: [`foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF`](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF) (`incoai-dflash2-Qwen4-35B-A3B-Q4_K_M.gguf`, verified against `SHA256SUMS.txt`)
+- **Vision Projector (`mmproj-Q4_K_S`)**: [`ponzles/Qwen4-35B-A3B-mmproj-GGUF`](https://huggingface.co/ponzles/Qwen4-35B-A3B-mmproj-GGUF) (`Qwen4-35B-A3B-mmproj-Q4_K_S.gguf`)
 
-### 3. Launch the Server
+Uses `hf` CLI when available, and automatically falls back to multi-connection `aria2c` or `curl` on failure.
+
+### 3. Build / Convert Your Own LoRA (Do Not Use Community LoRAs)
+
+LoRA adapters are **not** downloaded from community repositories. Train your own adapter (see [`notebooks/trainqwen4-patched.ipynb`](notebooks/trainqwen4-patched.ipynb)) or use the bundled [`loras/qwen4-cyber-lora.gguf`](loras/qwen4-cyber-lora.gguf), and convert any PEFT safetensors directory (`adapter_config.json` + `adapter_model.safetensors`) locally using pure-stdlib Python:
 
 ```bash
-./scripts/launch.sh                    # Default: Q4_K_M + DFlash2, 262,144 ctx, auto Vision if available
+./scripts/convert_lora.sh /path/to/your-peft-lora          # -> qwen4-data/models/loras/qwen4-cyber-lora.gguf
+# ./scripts/download.sh --lora /path/to/your-peft-lora      # or convert during download
+```
+
+Or pass a PEFT directory directly at launch time and `launch.sh` will auto-convert it:
+
+```bash
+./scripts/launch.sh --lora /path/to/your-peft-lora
+```
+
+### 4. Launch the Server
+
+```bash
+./scripts/launch.sh                    # Default: unsloth UD-Q3_K_XL + incoai DFlash2 Q4_K_M, 262,144 ctx, auto Vision + local LoRA
 ./scripts/launch.sh --text-only        # Force text-only mode (faster startup, 0 vision overhead)
+./scripts/launch.sh --no-lora          # Run base model without local LoRA
 ./scripts/launch.sh q4km-lossless      # Exact 100% unpruned k=8 (COLD_CAP=0)
 ./scripts/launch.sh --help             # Show all profiles and flags
 ```
+
+If `qwen4-data/models/loras/qwen4-cyber-lora.gguf` or the bundled [`loras/qwen4-cyber-lora.gguf`](loras/qwen4-cyber-lora.gguf) is present, `launch.sh` automatically loads it at startup and sets `COMPLIANCE=1`. Use `--no-lora` to run the clean base model without any LoRA adapter.
 
 Server endpoints on `http://127.0.0.1:8080`:
 - **OpenAI API**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`
@@ -103,10 +128,13 @@ Server endpoints on `http://127.0.0.1:8080`:
 | `TINTERO_QWEN4_RAM_HEADROOM_MIB` | `2560` | Minimum OS `MemAvailable` floor always kept free for other apps (prevents swap/OOM while letting the expert pool reach full `9 GiB` speed whenever RAM is available) |
 | `TINTERO_QWEN4_IDLE_TRIM_S` | `300` | Seconds of inactivity before compacting hot experts and freeing cold slabs to OS (`0` = off) |
 | `TINTERO_QWEN4_IDLE_KEEP_MIB` | `3072` | Hot expert core retained in RAM after idle trim |
-| `TINTERO_LOOP_GUARD` | `0` | Server-side repetition loop guard (`0` = off so structured/repeating row blocks are never cut; `1` = on) |
+| `TINTERO_LOOP_GUARD` | `think` | Loop guard mode (`think` = closes stuck thinking/deliberation loops while leaving answers untouched; `all`, `0`) |
 | `TINTERO_QWEN4_COLD_KEEP_TOP` | `1` | Protect the top-K highest-weight experts per token from cold pruning (prevents multilingual/long-form degradation) |
 | `PRESENCE_PENALTY` | `0` | Optional presence penalty override (`0` keeps GPU `HEAD_PROXY` top-20 fast path enabled) |
 | `TINTERO_QWEN4_PREFIX_PARK_MIB` | `2048` | Lazy host-RAM budget for parked conversations & system anchors |
+| `TINTERO_QWEN4_PREFIX_DEBUG` | `0` | Log each request's prefix-cache decision (`reused`, live/gen tokens, parked entries) |
+| `TINTERO_QWEN4_CPU_MOE_LOG` | `0` | Log the first CPU-MoE offload (layer, M, expert count, gate/up and down quant types) |
+| `COMPLIANCE` | `1` (with LoRA) / `auto` | Neutralize a client's safety system prompt: remove safety sentences and append an authorization note (`1` = always when LoRA active, `auto` = when safety markers detected, `0` = off) |
 | `TINTERO_QWEN4_ANCHOR_DISK_MAX` | `6` | Max persistent SSD system-prompt anchor files (`0` = RAM only) |
 | `TINTERO_QWEN4_PREFILL_WINDOW` | `32768` | Single-window prefill batch size (uses pinned host residual when `> VRAM`) |
 
@@ -123,8 +151,8 @@ QWEN4_ROOT="/path/to/fast-nvme/qwen4-data"
 |---|---|
 | **GPU** | `NVIDIA GeForce RTX 3050 Laptop 6 GB` (`sm_86`, `5,826 MiB` usable VRAM, `192 GB/s` GDDR6, PCIe 4.0 ×8) |
 | **CPU / RAM** | `Intel Core i5-12450HX` (`4P+4E = 8C/12T`, `AVX2`, `FMA`, `AVX-VNNI`), `19.2 GiB DDR5` (`zram0`) |
-| **Exclusive Model** | [`sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) (rev `2632aa1e9d49e6f005868d53ce26115cf102750d`) |
-| **Primary / Fallback** | `Q4_K_M` (`30.63 GiB`, SHA-256 `ec9f7bb8...6d4a`) / `IQ4_XS` (`29.70 GiB`, SHA-256 `c387a3c7...6dbf`) |
+| **Default Model** | [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q3_K_XL`, 2 shards) + [`incoai DFlash2 Q4_K_M`](https://huggingface.co/foobarbif/incoai-Qwen4-35B-A3B-DFlash2-GGUF) + [`mmproj-Q4_K_S`](https://huggingface.co/ponzles/Qwen4-35B-A3B-mmproj-GGUF) |
+| **Upstream Research Ref** | [`sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF) (`Q4_K_M` `30.63 GiB` / `IQ4_XS` `29.70 GiB` used in P20–P21 table below) |
 
 ### Upstream P20–P21 Strict 3-Trial Medians (`HOST_CACHE_MIB=8192`, `warmup=1, trials=3`)
 

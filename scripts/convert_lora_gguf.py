@@ -26,7 +26,7 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 
 _LAYER_PROJ_RE = re.compile(
-    r"(?:^|\.)layers\.(\d+)\.(self_attn|linear_attn|mlp|shared_expert)\.([a-zA-Z0-9_]+)\.lora_([AB])(?:\.default)?\.weight$"
+    r"(?:^|\.)layers\.(\d+)\.(self_attn|linear_attn|(?:mlp\.)?shared_expert|mlp)\.([a-zA-Z0-9_]+)\.lora_([AB])(?:\.default)?\.weight$"
 )
 
 _DIRECT_MAP = {
@@ -222,7 +222,7 @@ def convert(src_dir: Path, out_path: Path, dtype: str = "f16", merge_qkv_gate: b
             skipped.append(k)
             continue
         layer = int(m.group(1))
-        block, proj, ab = m.group(2), m.group(3), m.group(4)
+        block, proj, ab = m.group(2).split(".")[-1], m.group(3), m.group(4)
         grouped.setdefault((layer, block, proj), {})[ab] = (k, entry)
 
     if skipped:

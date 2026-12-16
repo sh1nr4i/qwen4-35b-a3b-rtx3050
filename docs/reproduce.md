@@ -9,7 +9,7 @@ Works on any x86-64 Linux host with a `6 GB+` NVIDIA GPU (`CUDA Toolkit`, `CMake
 # Optional: CUDA_ARCH=86-real ./scripts/build.sh
 ```
 
-## 2. Download Model & DFlash2 Drafter
+## 2. Download Model, DFlash2 Q4_K_M & Vision mmproj Q4_K_S
 
 By default, everything is stored inside `./qwen4-data/`. To place models and caches on a separate fast NVMe partition, create a gitignored `scripts/local.sh`:
 
@@ -20,13 +20,18 @@ echo 'QWEN4_ROOT="/path/to/fast-nvme/qwen4-data"' > scripts/local.sh
 Then download the weights:
 
 ```bash
-./scripts/download.sh Q4_K_M            # Qwen4-35B-A3B-Cyber Q4_K_M (30.63 GiB) + DFlash2 Q8_0 + SHA-256 check
-# ./scripts/download.sh Q3_K_M          # Smaller quant option
-# ./scripts/download.sh IQ4_XS          # 29.70 GiB fallback
-# ./scripts/download.sh Q4_K_M --mmproj # Also download mmproj for Vision
+./scripts/download.sh                   # UD-Q3_K_XL (2 shards) + incoai DFlash2 Q4_K_M + mmproj Q4_K_S
+# ./scripts/download.sh --no-mmproj     # Skip vision mmproj
+# ./scripts/download.sh --dflash2-only  # Only update incoai DFlash2 Q4_K_M
+# ./scripts/download.sh --mmproj-only   # Only update mmproj Q4_K_S
+# ./scripts/download.sh Q4_K_M          # Optional single-file Cyber Q4_K_M quant
 ```
 
-`download.sh` uses `hf` CLI when installed, or automatically falls back to `aria2c` / `curl` (set `USE_ARIA2=1` to force `aria2c`).
+`download.sh` uses `hf` CLI when available, and automatically falls back to `aria2c` or `curl` (set `USE_ARIA2=1` to force `aria2c`). LoRA adapters are **not** downloaded from community repos; train/build your own ([`notebooks/trainqwen4-patched.ipynb`](../notebooks/trainqwen4-patched.ipynb)) or use the bundled `loras/qwen4-cyber-lora.gguf`, and convert local PEFT dirs with:
+
+```bash
+./scripts/convert_lora.sh /path/to/your-peft-lora
+```
 
 ## 3. Launch Profiles (`262,144` Context)
 

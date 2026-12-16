@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build the native Qwen4 CUDA engine (engines/tintero) and optional Python venv.
+# Build the native Qwen4 CUDA engine (engines/tintero) and Python runtime dependencies.
 # Usage:
-#   ./scripts/build.sh                # build tintero (auto-detects GPU SM arch & CPU cores)
+#   ./scripts/build.sh                # build tintero + auto-setup .venv if jinja2/regex are missing
+#   ./scripts/build.sh --venv         # force create/update .venv with jinja2/regex/numpy
+#   ./scripts/build.sh --no-venv      # build C++/CUDA binary only
 #   CUDA_ARCH=86-real ./scripts/build.sh
-#   ./scripts/build.sh --venv         # also create/update .venv with jinja2/regex/numpy
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
@@ -11,18 +12,19 @@ SRC=${SRC:-$TINTERO_SRC}
 BUILD=${BUILD:-$TINTERO_BUILD}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 6)}
 CUDA_ARCH=${CUDA_ARCH:-native}
-SETUP_VENV=0
+SETUP_VENV="auto"
 
 for arg in "$@"; do
   case "$arg" in
-    --venv) SETUP_VENV=1 ;;
+    --venv) SETUP_VENV="1" ;;
+    --no-venv) SETUP_VENV="0" ;;
     -h|--help)
-      echo "Usage: $0 [--venv]"
+      echo "Usage: $0 [--venv|--no-venv]"
       echo "Env: CUDA_ARCH=native|86-real|89-real  JOBS=$(nproc 2>/dev/null || echo 6)"
       exit 0
       ;;
     *)
-      echo "Unknown argument: $arg (use --venv or --help)" >&2
+      echo "Unknown argument: $arg (use --venv, --no-venv, or --help)" >&2
       exit 1
       ;;
   esac
@@ -49,11 +51,22 @@ cmake -B "$BUILD" "${GEN_ARGS[@]}" \
 cmake --build "$BUILD" --target tintero -j "$JOBS"
 ls -lh "$BUILD/tintero"
 
-if [ "$SETUP_VENV" -eq 1 ] || [ ! -x "$QWEN4_REPO/.venv/bin/python" ]; then
-  if [ "$SETUP_VENV" -eq 1 ]; then
-    echo "Setting up Python virtual environment in $QWEN4_REPO/.venv ..."
-    python3 -m venv "$QWEN4_REPO/.venv"
-    "$QWEN4_REPO/.venv/bin/pip" install --upgrade pip
-    "$QWEN4_REPO/.venv/bin/pip" install jinja2 regex numpy
+if [ ! -x "$BUILD/tintero-vision" ]; then
+  echo "NOTE: optional $BUILD/tintero-vision not built (launch.sh will run in text-only mode unless tintero-vision is present)."
+fi
+
+need_venv=0
+if [ "$SETUP_VENV" = "1" ]; then
+  need_venv=1
+elif [ "$SETUP_VENV" = "auto" ] && [ ! -x "$QWEN4_REPO/.venv/bin/python" ]; then
+  if ! python3 -c "import jinja2, regex" 2>/dev/null; then
+    need_venv=1
   fi
+fi
+
+if [ "$need_venv" -eq 1 ]; then
+  echo "Setting up Python virtual environment in $QWEN4_REPO/.venv ..."
+  python3 -m venv "$QWEN4_REPO/.venv"
+  "$QWEN4_REPO/.venv/bin/pip" install --upgrade pip
+  "$QWEN4_REPO/.venv/bin/pip" install jinja2 regex numpy
 fi
