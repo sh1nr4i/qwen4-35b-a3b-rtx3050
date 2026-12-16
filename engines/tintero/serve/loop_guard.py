@@ -196,6 +196,9 @@ class LoopGuard:
             self.in_think = False
         if self.think_only and not self.in_think:
             return None
+        return self._push_loop(t, written)
+
+    def _push_loop(self, t: int, written: int | None = None) -> Action | None:
         loop = self.det.push(t, self.in_think)
         if loop is None:
             return None
@@ -433,21 +436,26 @@ class ToolSafeGuard(LoopGuard):
         return (was or self.in_tool), piece_text
 
     def push(self, t: int, written: int | None = None) -> Action | None:
-        if self.think_only and not self.in_think:
-            return None
+        if self.in_think and t == self.think_end:
+            self.in_think = False
         inside, piece_text = self._follow(t)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
-        act = super().push(t, written)
+        if self.think_only and not self.in_think and not inside:
+            if self.det.n:
+                self.det.reset()
+            return None
+        act = self._push_loop(t, written)
         if act is None:
             return self._check_think_deliberation(piece_text, written)
         if inside or self.since_tool < act.drop:
             self.events.pop()                   # a loop that touches a tool call: not counted, nothing dropped
             self.hits[act.where] -= 1
-            if not self.in_tool or self.tool_penalised or self.call_n < act.period + act.drop:
+            if not self.in_tool or self.call_n < act.period + act.drop:
                 return None                     # (a loop of whole calls, or one this call began with: nothing)
-            self.tool_penalised = True          # (inside one call's text: only the penalty, the tokens stay)
-            act = act._replace(kind=PENALTY, drop=0, where="tool call")
+            kind = STOP if self.tool_penalised else PENALTY
+            self.tool_penalised = True          # (1st loop: short penalty; 2nd loop in same call: stop cleanly)
+            act = act._replace(kind=kind, drop=0, where="tool call")
             self.events.append(act)
             return act
         # Structured blocks (fenced code, tables, ASCII borders, row markers) legitimately repeat 3-5 times;

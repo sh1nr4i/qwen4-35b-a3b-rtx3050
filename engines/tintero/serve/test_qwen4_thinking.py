@@ -1166,6 +1166,30 @@ class Qwen4ServiceAndApiTests(unittest.TestCase):
             self.assertTrue(thinking_l)
             self.assertIn(b"Reasoning effort is set to low.", self.tok.decode(ids_l).encode("utf-8"))
 
+    def test_30_think_only_guard_breaks_stuck_tool_call_loop(self):
+        # Under TINTERO_LOOP_GUARD='think', a stuck repetition loop inside a single <tool_call>
+        # must still trigger PENALTY first and STOP if it keeps repeating (never 10K-token hangs).
+        repeated_block = "https://telkomuniversity.ac.id/fakultas-informasi-biaya-kuliah-item-abc\n"
+        stuck_call = (
+            "<tool_call>\n<function=web_extract>\n<parameter=urls>\n"
+            + (repeated_block * 12)
+        )
+        seq = self.tok.encode("Need web_extract.", parse_special=False) + [248069] + self.tok.encode(stuck_call, parse_special=False)
+        svc, eng = self._make_service([seq, self.tok.encode(repeated_block * 10, parse_special=False)])
+        svc.loop_guard = "think"
+        svc.think_budget = 32768
+        tools = [{"name": "web_extract", "parameters": {"type": "object", "properties": {"urls": {"type": "string"}}}}]
+        msgs, t_norm, kw = openai_to_messages(
+            {"messages": [{"role": "user", "content": "Extract"}], "tools": tools, "reasoning_effort": "medium"},
+            keep_system=True,
+        )
+        ids, thinking, max_new = svc.prepare(msgs, t_norm, kw, 4096)
+        chunks = list(openai_chunks(svc, {"tools": tools}, ids, thinking, t_norm, max_new, threading.Event()))
+        collected = openai_collect(chunks)
+        self.assertGreaterEqual(len(eng.calls), 2, "expected loop guard PENALTY restart mid-tool_call")
+        self.assertIn("repetition_penalty", eng.calls[1]["sampling"] or {})
+        self.assertLess(collected["usage"]["completion_tokens"], 600)
+
 
 if __name__ == "__main__":
     unittest.main()
