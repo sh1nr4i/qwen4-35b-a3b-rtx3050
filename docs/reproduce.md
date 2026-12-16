@@ -31,12 +31,14 @@ Then download the weights:
 
 ```bash
 ./scripts/convert_lora.sh /path/to/your-peft-lora
+# Optional: bake rank-1 DWM refusal ablation locally into a single rank-33 GGUF LoRA:
+.venv/bin/python scripts/ablate_lora.py --lora qwen4-data/models/loras/qwen4-cyber-lora.gguf --scale 3.0
 ```
 
 ## 3. Launch Profiles (`262,144` Context)
 
 ```bash
-# Default Approx profile (Q4_K_M + DFlash2, 262K ctx, persistent prefix anchor cache, idle auto-unload)
+# Default Approx profile (UD-Q3_K_XL + incoai DFlash2 Q4_K_M + mmproj Q4_K_S + bundled LoRA, 262K ctx)
 ./scripts/launch.sh
 
 # Pure text-only mode (disables vision encoder at startup)
@@ -66,11 +68,11 @@ Or select `<model>-text` directly in your client's model dropdown for text-only 
 ## 4. Tests, Benchmarks & Quality Gates
 
 ```bash
-# Qwen4 thinking-effort & tag-leak unit tests (31 tests)
-.venv/bin/python engines/tintero/serve/test_qwen4_thinking.py
+# Qwen4 thinking-effort & tag-leak unit tests
+PYTHONPATH=engines/tintero .venv/bin/python -m unittest serve.test_qwen4_thinking
 
-# Strict 7-workload suite (rustc, Python AST, DAG 14+8, split prefill/decode SSD I/O)
-.venv/bin/python scripts/bench_workloads.py --trials 5 --warmup-trials 1 --out benchmarks/run.json
+# Strict 3-trial suite on current default (UD-Q3_K_XL + incoai DFlash2 Q4_K_M + LoRA)
+.venv/bin/python scripts/bench_workloads.py --workloads VERBATIM_EDIT REASONING_4K SUSTAINED_2K TOOL_CALLING AGENTIC_REAL --warmup-trials 1 --trials 3 --out benchmarks/run.json
 
 # Tokenizer-exact 114,688-token 3-needle diverse-filler 128K test
 .venv/bin/python scripts/bench_128k_exact.py --out benchmarks/128k_run.json

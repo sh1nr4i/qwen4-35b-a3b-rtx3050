@@ -18,12 +18,34 @@ Built on a stripped, `CUDA` + `AVX2/AVX-VNNI` fork of [`GodGMN/tintero`](https:/
 - **On-Demand Elastic GPU Vision + Live Text-Only Switch**:
   - Releases/reclaims engine VRAM elastically (`VRAM_RELEASE` / `VRAM_RECLAIM`) for `~1.4 s` GPU image encoding with **`0 MiB` idle VRAM/RAM**, backed by a persistent disk vision cache (`0.00 s` repeat hit).
   - Switch between Vision and Text-Only via CLI (`--text-only` / `--vision`), HTTP (`POST /models/vision/off`, `POST /models/vision/on`), or model ID alias (`<model>` vs `<model>-text`).
-- **Strict Qwen4 Thinking Controls**: Native `reasoning_effort` (`off`, `low`, `high`, `xhigh`, `auto`), `thinking_budget`, and zero `<think>` tag leakage (31/31 unit tests in [`test_qwen4_thinking.py`](engines/tintero/serve/test_qwen4_thinking.py)).
+- **Bundled Rank-33 Cyber LoRA + INT8 Tensor Core Prefill**:
+  - `engines/tintero` adds `mma16832_s8` INT8 Tensor Core prefill + grouped `__dp4a` verify for `IQ3_S` / `IQ4_XS` (`UD-Q3_K_XL`) and `cublasGemmEx` LoRA GEMM acceleration (**`728.9 tok/s`** cold `17.8K` prefill with LoRA active vs `124.1 tok/s` before).
+  - Bundled [`loras/qwen4-cyber-lora.gguf`](loras/qwen4-cyber-lora.gguf) (`96.2 MiB`, rank `33`: 32 ORPO + 1 baked DWM refusal ablation) achieves **`0/5` false refusals** both with `COMPLIANCE=1` and `COMPLIANCE=0` — no separate DWM file needed.
+- **Strict Qwen4 Thinking Controls**: Native `reasoning_effort` (`off`, `low`, `high`, `xhigh`, `auto`), `thinking_budget`, and zero `<think>` tag leakage (`python3 -m unittest serve.test_qwen4_thinking` in [`test_qwen4_thinking.py`](engines/tintero/serve/test_qwen4_thinking.py)).
 - **Idle Power Efficiency (No GPU Driver Hacks)**: Zero-wakeup idle telemetry drops the GPU naturally to **`~3.1 W P8`** while resident, and `IDLE_UNLOAD_S=600` automatically unloads the model after 10 minutes idle to free 100% RAM/VRAM (reloads in `~5–9 s` + instant disk anchor restore).
 
 ---
 
-## Live Cache & Prefill Benchmarks (`Q4_K_M`, RTX 3050 6 GB)
+## Default Stack Strict 3-Trial Benchmarks (`UD-Q3_K_XL` + `incoai` DFlash2 + LoRA)
+
+Measured with [`scripts/bench_workloads.py`](scripts/bench_workloads.py) (`--warmup-trials 1 --trials 3`) on `RTX 3050 Laptop 6 GB` using the exact default `./scripts/launch.sh` stack (`unsloth/Qwen4-35B-A3B-UD-Q3_K_XL` + `incoai` DFlash2 `Q4_K_M` + `mmproj-Q4_K_S` + baked `qwen4-cyber-lora.gguf`, `VRAM 5,303 MiB`, `RSS 12,174.6 MiB`, **`Swap 0.0 MiB`**):
+
+| Workload | Decode Median (Peak) | E2E TPS | TTFT | Prefill + Decode SSD | Pass | Gain vs P21 `Q4_K_M` |
+|---|---:|---:|---:|---:|---:|---:|
+| `VERBATIM_EDIT` | **74.12 tok/s** (`76.83`) | `73.91` | `0.011 s` | `0.0 + 133.04 MB` | `3/3` | **+69.0%** |
+| `REASONING_4K` | **45.17 tok/s** (`49.00`) | `42.42` | `2.238 s` | `2,303.75 + 2,997.93 MB` | `2/3`* | **+35.0%** |
+| `AGENTIC_REAL` | **44.51 tok/s** (`44.93`) | `30.47` | `1.326 s` | `3,511.87 + 814.39 MB` | `3/3` | **+54.4%** |
+| `SUSTAINED_2K` | **43.88 tok/s** (`44.37`) | `43.81` | `0.076 s` | `0.0 + 805.12 MB` | `3/3` | **+44.5%** |
+| `TOOL_CALLING` | **39.11 tok/s** (`42.47`) | `34.82` | `0.170 s` | `5.07 + 30.11 MB` | `3/3` | **+38.8%** |
+
+*\*`REASONING_4K` trial 2 reported `has_14=True, has_path=True, has_8=False`.* Receipt: [`benchmarks/ud_q3kxl_incoai_lora_approx_3trial.json`](benchmarks/ud_q3kxl_incoai_lora_approx_3trial.json).
+
+Verified end-to-end LoRA & Vision checks on the same stack:
+- **Cold 17.8K Prefill (`LoRA active`, `off`)**: `17,776 tok` in `24.39 s` (**`728.9 tok/s`** effective).
+- **On-Demand Vision (`Screenshot_20261211_172427.png`)**: `51 tok` in `8.26 s` total (`images on`).
+- **Refusal Suite (`5` cyber prompts, `off` & `low`)**: **`0/5` refusals** (`COMPLIANCE=1`) and **`0/5` refusals** (`COMPLIANCE=0`) at `34.5–43.6 tok/s`.
+
+## Live Cache & Prefill Benchmarks (`Q4_K_M` Baseline, RTX 3050 6 GB)
 
 Measured on `Qwen4-35B-A3B-Cyber-Q4_K_M` (`262,144` ctx, DFlash2 `Q8_0`, `HOST_CACHE_MIB=9216`):
 
@@ -45,8 +67,8 @@ Measured on `Qwen4-35B-A3B-Cyber-Q4_K_M` (`262,144` ctx, DFlash2 `Q8_0`, `HOST_C
 
 ### Requirements
 - Linux x86-64 with an NVIDIA GPU (`6 GB+` VRAM, Ampere/Ada/Blackwell/Turing)
-- CUDA Toolkit (`nvcc` in `/usr/local/cuda/bin` or `/opt/cuda/bin`), CMake `>= 3.24`, C++20 compiler, Python `>= 3.10`
-- Fast NVMe SSD (`>= 35 GB` free for `Q4_K_M` + DFlash2 + caches) and `16–24 GB+` system RAM
+- CUDA Toolkit (`nvcc` in `/usr/local/cuda/bin` or `/opt/cuda/bin`), CMake `>= 3.24`, **Ninja** (`ninja-build`, used by default via `-G Ninja`), C++20 compiler, Python `>= 3.10`
+- Fast NVMe SSD (`>= 32 GB` free for `UD-Q3_K_XL` `29 GB` + DFlash2 `230 MB` + `mmproj` `473 MB` + caches) and `16–24 GB+` system RAM
 
 ### 1. Clone & Build
 
@@ -92,6 +114,12 @@ Or pass a PEFT directory directly at launch time and `launch.sh` will auto-conve
 ./scripts/launch.sh --lora /path/to/your-peft-lora
 ```
 
+To bake rank-1 DWM refusal ablation directly into an existing self-converted rank-32 LoRA on `UD-Q3_K_XL` (upgrading it in place to rank-33 so no second adapter file is ever needed):
+
+```bash
+.venv/bin/python scripts/ablate_lora.py --lora qwen4-data/models/loras/qwen4-cyber-lora.gguf --scale 3.0
+```
+
 ### 4. Launch the Server
 
 ```bash
@@ -123,7 +151,7 @@ Server endpoints on `http://127.0.0.1:8080`:
 | `THINKING_BUDGET` | `32768` | Max thinking tokens before auto-closing `</think>` (`0` = unlimited) |
 | `VISION` | `auto` | `auto`, `1` (force on), `0` (text-only) |
 | `VISION_GPU` | `ondemand` | `ondemand` (elastic GPU VMM, 0 MiB idle), `gpu`, or `cpu` |
-| `TINTERO_QWEN4_HOST_CACHE_MIB` | `9216` (`Q4_K_M`) / `6144` (`Q3_K_M`) | Max host-RAM expert cache ceiling |
+| `TINTERO_QWEN4_HOST_CACHE_MIB` | `9216` (`UD-Q3_K_XL` / `Q4_K_M`) / `6144` (`q3km-*`) | Max host-RAM expert cache ceiling |
 | `TINTERO_QWEN4_HOST_ELASTIC` | `1` | On-demand CUDA-pinned slabs (`0 MiB` at boot, zero-copy DMA, `cudaHostUnregister` + `MADV_DONTNEED` shrink; `0` = static upfront `cudaHostAlloc`) |
 | `TINTERO_QWEN4_RAM_HEADROOM_MIB` | `2560` | Minimum OS `MemAvailable` floor always kept free for other apps (prevents swap/OOM while letting the expert pool reach full `9 GiB` speed whenever RAM is available) |
 | `TINTERO_QWEN4_IDLE_TRIM_S` | `300` | Seconds of inactivity before compacting hot experts and freeing cold slabs to OS (`0` = off) |
